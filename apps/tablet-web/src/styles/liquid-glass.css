@@ -660,12 +660,32 @@ textarea {
 }
 
 /* Floating Navigation Dock */
-.floating-dock-anchor {
+.floating-dock-center {
   position: fixed;
-  left: 50%;
+  left: 0;
+  right: 0;
   bottom: 16px;
-  transform: translateX(-50%);
+  display: flex;
+  justify-content: center;
+  pointer-events: none;
   z-index: 30;
+}
+
+.floating-dock-anchor {
+  pointer-events: auto;
+}
+
+.md-prose,
+.wb-msg-body {
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  max-width: 100%;
+}
+
+.md-prose pre,
+.wb-msg-body pre {
+  max-width: 100%;
+  overflow-x: auto;
 }
 
 .floating-dock {

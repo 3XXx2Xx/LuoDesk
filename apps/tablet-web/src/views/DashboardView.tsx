@@ -265,7 +265,9 @@ export const DashboardView: React.FC = () => {
           ) : (
             snapshot.agents.map((agent) => {
               const badge = workStateBadge(agent.workState);
-              const latestSession = snapshot.sessions.find((s) => s.agentId === agent.id);
+              const agentSessions = snapshot.sessions.filter((s) => s.agentId === agent.id);
+              const latestSession = agentSessions[0];
+              const totalSessions = Math.max(agentSessions.length, agent.activeSessionCount);
               return (
                 <GlassSurface
                   key={agent.id}
@@ -303,7 +305,10 @@ export const DashboardView: React.FC = () => {
 
                   <div className="dash-agent-foot">
                     <div className="dash-cap-tags">
-                      <span>{agent.activeSessionCount} 会话</span>
+                      <span>
+                        {totalSessions} 会话
+                        {agent.activeSessionCount > 0 ? ` (${agent.activeSessionCount} 活跃)` : ""}
+                      </span>
                       {agent.capabilities.sendMessage ? (
                         <span>双向控制</span>
                       ) : (

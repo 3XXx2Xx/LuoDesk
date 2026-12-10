@@ -210,9 +210,10 @@ pub fn match_song_id(value: &Value, title: &str, artist_name: &str, album: &str)
             .or(v["al"]["name"].as_str())
             .or(v["album"].as_str())
             .unwrap_or_default();
+        let album_matches = album.is_empty() || al == album;
         if name == title
             && ar == artist_name
-            && al == album
+            && album_matches
             && let Some(id) = v["song_id"].as_u64().or(v["id"].as_u64())
         {
             ids.insert(id);
@@ -245,6 +246,46 @@ impl LyricsService {
             storage,
             client: reqwest::Client::new(),
         }
+    }
+    pub async fn search_song_id(&self, title: &str, artist_name: &str) -> Option<(u64, i64)> {
+        if title.trim().is_empty() {
+            return None;
+        }
+        let query = if artist_name.trim().is_empty() {
+            title.trim().to_string()
+        } else {
+            format!("{} {}", title.trim(), artist_name.trim())
+        };
+        let v: Value = self
+            .client
+            .get("https://music.163.com/api/search/get/web")
+            .header("Referer", "https://music.163.com/")
+            .query(&[("s", query), ("type", "1".into()), ("limit", "5".into())])
+            .timeout(std::time::Duration::from_secs(6))
+            .send()
+            .await
+            .ok()?
+            .error_for_status()
+            .ok()?
+            .json()
+            .await
+            .ok()?;
+        let songs = v["result"]["songs"].as_array()?;
+        for song in songs {
+            let name = song["name"].as_str().unwrap_or_default();
+            let ar = artist(song.get("artists").unwrap_or(&Value::Null));
+            if name.eq_ignore_ascii_case(title)
+                && (artist_name.is_empty()
+                    || ar.to_lowercase().contains(&artist_name.to_lowercase()))
+                && let Some(id) = song["id"].as_u64()
+            {
+                let dur = song["duration"].as_i64().unwrap_or(0);
+                return Some((id, dur));
+            }
+        }
+        songs
+            .first()
+            .and_then(|song| Some((song["id"].as_u64()?, song["duration"].as_i64().unwrap_or(0))))
     }
     pub async fn get(&self, track: &str, song_id: u64) -> ApiResult<MusicLyrics> {
         if let Some(mut cached) = self.storage.lyrics(track.into()).await.map_err(error)? {
@@ -412,11 +453,24 @@ impl MusicService {
                 }
                 if attempted.as_ref() != Some(&key) {
                     attempted = Some(key.clone());
-                    if let Some(id) = current.song_id
-                        && let Ok(lyrics) = self.lyrics.get(&key, id).await
-                    {
-                        current.lyrics = Some(lyrics);
+                    let resolved = if let Some(id) = current.song_id {
+                        Some((id, current.duration_ms))
+                    } else {
+                        self.lyrics
+                            .search_song_id(&current.title, &current.artist)
+                            .await
+                    };
+                    if let Some((id, fallback_dur)) = resolved {
+                        current.song_id = Some(id);
+                        if current.duration_ms <= 0 && fallback_dur > 0 {
+                            current.duration_ms = fallback_dur;
+                        }
+                        if let Ok(lyrics) = self.lyrics.get(&key, id).await {
+                            current.lyrics = Some(lyrics);
+                        }
                     }
+                } else if current.duration_ms <= 0 && previous.duration_ms > 0 {
+                    current.duration_ms = previous.duration_ms;
                 }
             }
             let event = music_event(&previous, &current);

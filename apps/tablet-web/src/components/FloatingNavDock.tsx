@@ -57,48 +57,50 @@ export const FloatingNavDock: React.FC = () => {
         </button>
       )}
 
-      <motion.nav
-        className="floating-dock-anchor"
-        aria-label="主视图导航"
-        initial={false}
-        animate={{
-          y: revealed ? 0 : 96,
-          opacity: revealed ? 1 : 0,
-        }}
-        transition={{ type: "spring", stiffness: 360, damping: 30 }}
-      >
-        <GlassSurface elevation="floating" rounded="pill" interactive className="floating-dock">
-          <div className="floating-dock-items">
-            {NAV_ITEMS.map((item) => {
-              const active = activeView === item.id;
-              return (
-                <button
-                  key={item.id}
-                  type="button"
-                  className={`dock-item ${active ? "is-active" : ""}`}
-                  onClick={() => setActiveView(item.id)}
-                  aria-current={active ? "page" : undefined}
-                >
-                  {active && (
-                    <motion.span
-                      layoutId="lg-dock-indicator"
-                      className="dock-active-lens"
-                      transition={{ type: "spring", stiffness: 420, damping: 32 }}
-                    />
-                  )}
-                  <span className="dock-item-icon">{item.icon}</span>
-                  <span className="dock-item-label">{item.label}</span>
-                  {item.id === "workbench" && pendingApprovals > 0 && (
-                    <span className="dock-badge" aria-label={`${pendingApprovals} 条待审批`}>
-                      {pendingApprovals}
-                    </span>
-                  )}
-                </button>
-              );
-            })}
-          </div>
-        </GlassSurface>
-      </motion.nav>
+      <div className="floating-dock-center">
+        <motion.nav
+          className="floating-dock-anchor"
+          aria-label="主视图导航"
+          initial={false}
+          animate={{
+            y: revealed ? 0 : 96,
+            opacity: revealed ? 1 : 0,
+          }}
+          transition={{ type: "spring", stiffness: 360, damping: 30 }}
+        >
+          <GlassSurface elevation="floating" rounded="pill" interactive className="floating-dock">
+            <div className="floating-dock-items">
+              {NAV_ITEMS.map((item) => {
+                const active = activeView === item.id;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    className={`dock-item ${active ? "is-active" : ""}`}
+                    onClick={() => setActiveView(item.id)}
+                    aria-current={active ? "page" : undefined}
+                  >
+                    {active && (
+                      <motion.span
+                        layoutId="lg-dock-indicator"
+                        className="dock-active-lens"
+                        transition={{ type: "spring", stiffness: 420, damping: 32 }}
+                      />
+                    )}
+                    <span className="dock-item-icon">{item.icon}</span>
+                    <span className="dock-item-label">{item.label}</span>
+                    {item.id === "workbench" && pendingApprovals > 0 && (
+                      <span className="dock-badge" aria-label={`${pendingApprovals} 条待审批`}>
+                        {pendingApprovals}
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          </GlassSurface>
+        </motion.nav>
+      </div>
     </>
   );
 };

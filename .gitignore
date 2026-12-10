@@ -33,7 +33,8 @@ apps/desktop/src-tauri/target/
 Thumbs.db
 desktop.ini
 
-# Workflow / scratch
+# Workflow / scratch / release bundles
 .workflow/
 .worktrees/
+dist-release/
 scratch/

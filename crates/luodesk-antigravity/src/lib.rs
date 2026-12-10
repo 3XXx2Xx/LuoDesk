@@ -126,12 +126,13 @@ impl AntigravityAdapter {
         }
         reqwest::Client::new()
             .post(format!(
-                "{}/exa.language_server_pb.ConversationService/ListConversations",
+                "{}/product.v1.ConversationService/ListConversations",
                 address.trim_end_matches('/')
             ))
-            .header("x-codeium-csrf-token", csrf)
+            .header("Connect-Protocol-Version", "1")
+            .header("x-antigravity-csrf-token", csrf)
             .timeout(std::time::Duration::from_secs(3))
-            .json(&json!({}))
+            .json(&json!({"pageSize": 50, "includeArchived": false}))
             .send()
             .await
             .map_err(error)?

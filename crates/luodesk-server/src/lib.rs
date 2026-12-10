@@ -21,7 +21,10 @@ use luodesk_system::{MetricsCollector, TransportProbe};
 use serde::Deserialize;
 use std::{net::SocketAddr, path::PathBuf, sync::Arc, time::Instant};
 use tokio::sync::{broadcast, oneshot};
-use tower_http::services::{ServeDir, ServeFile};
+use tower_http::{
+    cors::CorsLayer,
+    services::{ServeDir, ServeFile},
+};
 #[derive(Clone, Debug)]
 pub struct ServerConfig {
     pub bind: String,
@@ -75,6 +78,20 @@ impl AppState {
             revocations,
             started: Instant::now(),
         })
+    }
+    pub async fn create_pairing_session(&self) -> PairingSessionInfo {
+        self.pairing
+            .create(self.transports.probe().await.endpoints, now_ms())
+    }
+    pub async fn revoke_device(&self, id: &str) -> ApiResult<bool> {
+        let removed = self.tokens.revoke(id).await?;
+        if removed {
+            let _ = self.revocations.send(id.to_string());
+        }
+        Ok(removed)
+    }
+    pub fn uptime_seconds(&self) -> u64 {
+        self.started.elapsed().as_secs()
     }
 }
 fn sys_hostname() -> String {
@@ -194,6 +211,7 @@ pub fn build_router(state: AppState, static_dir: Option<PathBuf>) -> Router {
         .route("/api/v1/snapshot", get(snapshot))
         .route("/ws/v1", get(websocket))
         .layer(middleware::from_fn_with_state(state.clone(), authorize))
+        .layer(CorsLayer::permissive())
         .with_state(state);
     if let Some(dir) = static_dir {
         router = router
@@ -237,7 +255,8 @@ fn bearer(headers: &HeaderMap) -> Option<&str> {
 async fn authorize(State(state): State<AppState>, mut request: Request, next: Next) -> Response {
     let path = request.uri().path();
     let method = request.method().clone();
-    let public = path == "/api/v1/health"
+    let public = method == axum::http::Method::OPTIONS
+        || path == "/api/v1/health"
         || path == "/api/v1/transports"
         || path == "/api/v1/pairing/complete"
         || path.starts_with("/api/v1/music/cover/")

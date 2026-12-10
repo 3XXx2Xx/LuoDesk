@@ -140,13 +140,27 @@ impl TransportProbe {
             }
             status.endpoints.push(TransportEndpoint {
                 transport: ConnectionTransport::UsbAdb,
-                label: "USB ADB".into(),
+                label: "有线 USB (ADB 直连)".into(),
                 url: format!("http://127.0.0.1:{}", self.port),
                 interface_name: None,
                 available: status.adb_reverse_active,
                 recommended: false,
                 secure_context: true,
-                detail: Some(format!("{} authorized device(s)", status.adb_devices.len())),
+                detail: Some(format!("{} 台已授权 ADB 设备", status.adb_devices.len())),
+            });
+        } else {
+            status.endpoints.push(TransportEndpoint {
+                transport: ConnectionTransport::UsbAdb,
+                label: "有线 USB (ADB 直连)".into(),
+                url: format!("http://127.0.0.1:{}", self.port),
+                interface_name: None,
+                available: false,
+                recommended: false,
+                secure_context: true,
+                detail: Some(
+                    "未检测到 adb（安装 Google.PlatformTools 后可一键绑定，或改用 USB 网络共享 / 蓝牙 PAN）"
+                        .into(),
+                ),
             });
         }
         #[cfg(windows)]
