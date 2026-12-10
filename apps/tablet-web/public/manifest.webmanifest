@@ -1,0 +1,27 @@
+{
+  "name": "LuoDesk · Liquid Glass Tablet Console",
+  "short_name": "LuoDesk",
+  "description": "High-craft Liquid Glass tablet companion for Codex, Antigravity, and synchronized lyrics.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "fullscreen",
+  "display_override": ["fullscreen", "standalone"],
+  "orientation": "landscape",
+  "background_color": "#091522",
+  "theme_color": "#0d1e2d",
+  "categories": ["productivity", "music", "utilities"],
+  "icons": [
+    {
+      "src": "/icons/luodesk-icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    },
+    {
+      "src": "/icons/luodesk-maskable.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "maskable"
+    }
+  ]
+}
