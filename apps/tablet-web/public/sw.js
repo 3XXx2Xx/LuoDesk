@@ -1,4 +1,4 @@
-const CACHE_NAME = "luodesk-shell-v1";
+const CACHE_NAME = "luodesk-shell-v2";
 const SHELL_ASSETS = [
   "/",
   "/index.html",
@@ -38,6 +38,22 @@ self.addEventListener("fetch", (event) => {
     url.pathname.startsWith("/ws/") ||
     url.pathname === "/ws"
   ) {
+    return;
+  }
+
+  // Network-first for HTML/navigation so tablet refreshes always load the latest bundle immediately
+  if (request.mode === "navigate" || url.pathname === "/" || url.pathname === "/index.html") {
+    event.respondWith(
+      fetch(request)
+        .then((response) => {
+          if (response.ok && response.type === "basic") {
+            const copy = response.clone();
+            void caches.open(CACHE_NAME).then((cache) => cache.put(request, copy));
+          }
+          return response;
+        })
+        .catch(() => caches.match(request)),
+    );
     return;
   }
 

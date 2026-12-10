@@ -118,9 +118,161 @@ export interface LiquidGlassCanvasProps {
  * Layer 1 of LuoDesk Liquid Glass Engine:
  * WebGL2 fluid ambient light field with Canvas2D fallback & eco static gradient mode.
  */
+function buildSoftCoverTile(img: HTMLImageElement): HTMLCanvasElement | null {
+  try {
+    // Two-stage downscale produces hardware-agnostic ultra-smooth liquid blur without CSS filter GPU bugs
+    const tiny = document.createElement("canvas");
+    tiny.width = 18;
+    tiny.height = 18;
+    const tCtx = tiny.getContext("2d");
+    if (!tCtx) return null;
+    tCtx.imageSmoothingEnabled = true;
+    tCtx.imageSmoothingQuality = "high";
+    tCtx.drawImage(img, 0, 0, 18, 18);
+
+    const tile = document.createElement("canvas");
+    tile.width = 48;
+    tile.height = 48;
+    const ctx = tile.getContext("2d");
+    if (!ctx) return null;
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = "high";
+    ctx.drawImage(tiny, 0, 0, 48, 48);
+    return tile;
+  } catch {
+    return null;
+  }
+}
+
 export const LiquidGlassCanvas: React.FC<LiquidGlassCanvasProps> = ({ paused = false }) => {
   const { palette, qualitySpec, coverUrl, nightDim } = useTheme();
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const coverCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const coverTileRef = useRef<HTMLCanvasElement | null>(null);
+  const [hasCoverTile, setHasCoverTile] = React.useState(false);
+
+  const showFlowingCover = Boolean(coverUrl) && !palette.isLight;
+
+  useEffect(() => {
+    if (!showFlowingCover || !coverUrl) {
+      coverTileRef.current = null;
+      setHasCoverTile(false);
+      return;
+    }
+    let cancelled = false;
+    const img = new Image();
+    img.crossOrigin = "anonymous";
+    img.onload = () => {
+      if (cancelled) return;
+      const tile = buildSoftCoverTile(img);
+      if (tile) {
+        coverTileRef.current = tile;
+        setHasCoverTile(true);
+      }
+    };
+    img.onerror = () => {
+      if (!cancelled) {
+        coverTileRef.current = null;
+        setHasCoverTile(false);
+      }
+    };
+    img.src = coverUrl;
+    return () => {
+      cancelled = true;
+    };
+  }, [coverUrl, showFlowingCover]);
+
+  // Single-canvas mobile-GPU-safe flowing album-art liquid renderer (zero CSS blur/blend glitches)
+  useEffect(() => {
+    const canvas = coverCanvasRef.current;
+    if (!canvas || !showFlowingCover || !hasCoverTile) {
+      return;
+    }
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+
+    canvas.width = 320;
+    canvas.height = 200;
+
+    let rafId = 0;
+    let disposed = false;
+    let lastFrame = 0;
+    const animate = qualitySpec.enableWebGL && !paused;
+    const minFrameMs = 33; // Smooth ~30fps liquid drift with minimal tablet battery draw
+
+    const drawFrame = (nowMs: number) => {
+      const tile = coverTileRef.current;
+      if (!tile) return;
+      const w = canvas.width;
+      const h = canvas.height;
+      const t = nowMs * 0.00028;
+
+      ctx.globalCompositeOperation = "source-over";
+      ctx.globalAlpha = 1;
+      ctx.fillStyle = palette.bgDeep;
+      ctx.fillRect(0, 0, w, h);
+
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = "high";
+
+      // Layer 1: Full-bleed gently breathing & rotating base cover
+      ctx.save();
+      ctx.translate(w * 0.5 + Math.sin(t * 0.7) * 18, h * 0.5 + Math.cos(t * 0.6) * 14);
+      ctx.rotate(t * 0.22);
+      const s1 = Math.max(w, h) * 1.45;
+      ctx.globalAlpha = 0.82;
+      ctx.drawImage(tile, -s1 * 0.5, -s1 * 0.5, s1, s1);
+      ctx.restore();
+
+      // Layer 2: Counter-rotating luminous lobe (internal canvas blend, zero DOM mix-blend-mode)
+      ctx.save();
+      ctx.globalCompositeOperation = "screen";
+      ctx.translate(w * (0.28 + Math.sin(t * 0.9) * 0.18), h * (0.34 + Math.cos(t * 0.75) * 0.16));
+      ctx.rotate(-t * 0.31);
+      const s2 = Math.max(w, h) * 1.05;
+      ctx.globalAlpha = 0.34;
+      ctx.drawImage(tile, -s2 * 0.5, -s2 * 0.5, s2, s2);
+      ctx.restore();
+
+      // Layer 3: Drifting warm/cool counterbalance lobe
+      ctx.save();
+      ctx.globalCompositeOperation = "source-over";
+      ctx.translate(w * (0.72 + Math.cos(t * 0.65) * 0.16), h * (0.68 + Math.sin(t * 0.85) * 0.14));
+      ctx.rotate(t * 0.26 + 1.2);
+      const s3 = Math.max(w, h) * 1.08;
+      ctx.globalAlpha = 0.42;
+      ctx.drawImage(tile, -s3 * 0.5, -s3 * 0.5, s3, s3);
+      ctx.restore();
+
+      // Layer 4: Subtle dark radial readability veil for crisp Liquid Glass cards & white text
+      ctx.globalCompositeOperation = "source-over";
+      ctx.globalAlpha = 1;
+      const veil = ctx.createRadialGradient(w * 0.48, h * 0.38, w * 0.08, w * 0.5, h * 0.5, w * 0.72);
+      veil.addColorStop(0, "rgba(6, 12, 22, 0.26)");
+      veil.addColorStop(1, "rgba(5, 10, 18, 0.58)");
+      ctx.fillStyle = veil;
+      ctx.fillRect(0, 0, w, h);
+    };
+
+    drawFrame(performance.now());
+    if (!animate) {
+      return;
+    }
+
+    const loop = (nowMs: number) => {
+      if (disposed) return;
+      rafId = requestAnimationFrame(loop);
+      if (nowMs - lastFrame < minFrameMs) return;
+      lastFrame = nowMs;
+      drawFrame(nowMs);
+    };
+
+    rafId = requestAnimationFrame(loop);
+    return () => {
+      disposed = true;
+      cancelAnimationFrame(rafId);
+    };
+  }, [showFlowingCover, hasCoverTile, qualitySpec.enableWebGL, paused, palette.bgDeep]);
   const targetColorsRef = useRef({
     bgDeep: hexToRgbNorm(palette.bgDeep),
     bgMid: hexToRgbNorm(palette.bgMid),
@@ -315,11 +467,13 @@ export const LiquidGlassCanvas: React.FC<LiquidGlassCanvasProps> = ({ paused = f
     };
   }, [qualitySpec, paused, palette]);
 
-  const showFlowingCover = Boolean(coverUrl) && !palette.isLight;
+  const useCoverCanvas = showFlowingCover && hasCoverTile;
 
   return (
     <div className="lg-ambient-stage" aria-hidden="true">
-      {qualitySpec.enableWebGL && !paused ? (
+      {useCoverCanvas ? (
+        <canvas ref={coverCanvasRef} className="lg-ambient-canvas" />
+      ) : qualitySpec.enableWebGL && !paused ? (
         <canvas ref={canvasRef} className="lg-ambient-canvas" />
       ) : (
         <div
@@ -328,30 +482,6 @@ export const LiquidGlassCanvas: React.FC<LiquidGlassCanvasProps> = ({ paused = f
             background: `radial-gradient(62% 58% at 24% 26%, ${palette.orbPrimary}44, transparent 70%), radial-gradient(56% 52% at 78% 74%, ${palette.orbSecondary}3c, transparent 72%), linear-gradient(145deg, ${palette.bgDeep}, ${palette.bgMid})`,
           }}
         />
-      )}
-      {showFlowingCover && (
-        <div
-          key={coverUrl}
-          className={`lg-cover-flow-stage ${!qualitySpec.enableWebGL || paused ? "is-paused" : ""}`}
-        >
-          <div
-            className="lg-cover-flow-layer is-base"
-            style={{ backgroundImage: `url("${coverUrl}")` }}
-          />
-          <div
-            className="lg-cover-flow-layer is-drift-a"
-            style={{ backgroundImage: `url("${coverUrl}")` }}
-          />
-          <div
-            className="lg-cover-flow-layer is-drift-b"
-            style={{ backgroundImage: `url("${coverUrl}")` }}
-          />
-          <div
-            className="lg-cover-flow-layer is-drift-c"
-            style={{ backgroundImage: `url("${coverUrl}")` }}
-          />
-          <div className="lg-cover-flow-veil" />
-        </div>
       )}
       {nightDim && <div className="lg-night-veil" />}
     </div>
