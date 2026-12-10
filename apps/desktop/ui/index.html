@@ -1,0 +1,138 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>LuoDesk · Windows 智能桌面中枢管理端</title>
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body data-theme="luo-cyan">
+  <div class="ambient-bg" aria-hidden="true">
+    <div class="orb orb-1"></div>
+    <div class="orb orb-2"></div>
+    <div class="orb orb-3"></div>
+  </div>
+
+  <div class="shell">
+    <header class="glass header">
+      <div class="brand">
+        <div class="brand-mark">L</div>
+        <div>
+          <h1>LuoDesk 桌面管理端</h1>
+          <p class="subtitle">AI Agent &amp; 网易云音乐桌面中枢 · 有线 USB / 蓝牙 PAN 优先</p>
+        </div>
+      </div>
+      <div class="header-actions">
+        <span id="server-pill" class="pill pill-warn">服务初始化中...</span>
+        <select id="theme-select" class="glass-select" aria-label="桌面端主题">
+          <option value="luo-cyan">Luo Cyan · 天依青</option>
+          <option value="sky-cyan">Sky Cyan · 天青</option>
+          <option value="obsidian">Obsidian · 曜石黑</option>
+          <option value="frost-white">Frost White · 冰霜浅色</option>
+        </select>
+        <button id="btn-toggle-server" class="btn btn-primary">停止服务</button>
+      </div>
+    </header>
+
+    <main class="grid">
+      <!-- 左侧：连接通道与平板配对 -->
+      <section class="glass card card-pairing">
+        <div class="card-head">
+          <h2>平板有线 USB / 蓝牙配对</h2>
+          <div class="row-gap">
+            <button id="btn-usb-bind" class="btn btn-accent">一键 USB ADB 绑定</button>
+            <button id="btn-refresh-pair" class="btn">刷新配对码</button>
+          </div>
+        </div>
+
+        <div class="pairing-layout">
+          <div class="qr-box">
+            <div id="qr-container" class="qr-svg" aria-label="配对二维码">加载中...</div>
+            <div class="pair-code-wrap">
+              <span class="label">一次性 6 位配对码</span>
+              <strong id="pairing-code" class="pair-code">------</strong>
+              <span id="pairing-ttl" class="muted">有效期计算中</span>
+            </div>
+          </div>
+
+          <div class="transports-col">
+            <div class="section-title">可用连接通道（有线 USB / 蓝牙优先）</div>
+            <div id="endpoints-list" class="endpoints-list"></div>
+            <div class="usb-hint">
+              <strong>推荐连接方式：</strong>
+              <span>① USB 线连接平板后点击「一键 USB ADB 绑定」，平板浏览器打开 <code>http://127.0.0.1:17890</code>（免证书原生支持 PWA 与常亮）；② 或开启 Android 蓝牙网络共享（Bluetooth PAN）/ USB 网络共享。</span>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 右侧：核心集成状态 -->
+      <section class="glass card card-status">
+        <div class="card-head">
+          <h2>集成与系统状态</h2>
+          <button id="btn-open-pwa" class="btn">在浏览器预览平板端</button>
+        </div>
+
+        <div id="agents-list" class="status-list"></div>
+
+        <div class="divider"></div>
+        <div class="section-title">网易云音乐（Windows SMTC）</div>
+        <div id="music-card" class="music-mini">等待检测到播放会话...</div>
+
+        <div class="divider"></div>
+        <div class="section-title">主机与服务资源占用</div>
+        <div id="metrics-grid" class="metrics-grid">
+          <div class="metric"><span>CPU</span><strong id="m-cpu">--%</strong></div>
+          <div class="metric"><span>内存</span><strong id="m-mem">--</strong></div>
+          <div class="metric"><span>服务 RSS</span><strong id="m-rss">-- MB</strong></div>
+          <div class="metric"><span>运行时长</span><strong id="m-up">--</strong></div>
+        </div>
+      </section>
+
+      <!-- 下左：网络与系统设置 + 已连接设备 -->
+      <section class="glass card card-devices">
+        <div class="card-head">
+          <h2>已授权平板设备</h2>
+          <span id="device-count" class="pill">0 台</span>
+        </div>
+        <div id="devices-list" class="devices-list">暂无已授权设备</div>
+
+        <div class="divider"></div>
+        <div class="section-title">网络与开机自启</div>
+        <div class="settings-row">
+          <label class="toggle-label">
+            <input type="checkbox" id="chk-usb-only" />
+            <span>仅限本机回环 / USB ADB 模式（127.0.0.1，禁止局域网访问）</span>
+          </label>
+        </div>
+        <div class="settings-row">
+          <label class="toggle-label">
+            <input type="checkbox" id="chk-autostart" />
+            <span>Windows 登录时自动启动 LuoDesk（最小化到系统托盘）</span>
+          </label>
+        </div>
+        <div class="settings-row inline">
+          <label for="input-port">监听端口</label>
+          <input id="input-port" type="number" min="1024" max="65535" value="17890" class="glass-input" />
+          <button id="btn-apply-net" class="btn">应用并重启服务</button>
+        </div>
+      </section>
+
+      <!-- 下右：诊断日志与版本协议 -->
+      <section class="glass card card-logs">
+        <div class="card-head">
+          <h2>实时诊断日志</h2>
+          <button id="btn-copy-diag" class="btn">复制诊断信息</button>
+        </div>
+        <pre id="logs-view" class="logs-view">等待服务日志...</pre>
+        <footer class="about-bar">
+          <span>LuoDesk v0.1.0 · Protocol v1.0.0</span>
+          <span>License: AGPL-3.0-only（含 AMLL 合规声明）</span>
+        </footer>
+      </section>
+    </main>
+  </div>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>
