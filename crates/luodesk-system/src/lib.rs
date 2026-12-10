@@ -76,9 +76,14 @@ pub fn find_executable(name: &str) -> Option<PathBuf> {
         .map(|p| p.join(name))
         .find(|p| p.is_file())
 }
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
 async fn output(program: &std::path::Path, args: &[&str]) -> Option<String> {
     let mut command = Command::new(program);
     command.args(args).kill_on_drop(true);
+    #[cfg(windows)]
+    command.creation_flags(CREATE_NO_WINDOW);
     let result = tokio::time::timeout(std::time::Duration::from_secs(8), command.output())
         .await
         .ok()?
@@ -163,40 +168,24 @@ impl TransportProbe {
                 ),
             });
         }
-        #[cfg(windows)]
-        {
-            let script = "Get-NetIPConfiguration | Where-Object {$_.NetAdapter.Status -eq 'Up'} | ForEach-Object { foreach ($ip in $_.IPv4Address) { [PSCustomObject]@{name=$_.InterfaceAlias;description=$_.InterfaceDescription;ip=$ip.IPAddress} } } | ConvertTo-Json -Compress";
-            if let Some(json) = output(
-                std::path::Path::new("powershell.exe"),
-                &["-NoProfile", "-NonInteractive", "-Command", script],
-            )
-            .await
-                && let Ok(value) = serde_json::from_str::<serde_json::Value>(&json)
-            {
-                let items = value.as_array().cloned().unwrap_or_else(|| vec![value]);
-                for item in items {
-                    let ip = item["ip"].as_str().unwrap_or_default();
-                    if ip.is_empty() || ip.starts_with("127.") || ip.starts_with("169.254.") {
+        if self.bind_address != "127.0.0.1" && self.bind_address != "::1" {
+            let networks = Networks::new_with_refreshed_list();
+            for (name, data) in &networks {
+                let transport = classify_interface(name);
+                for ip_net in data.ip_networks() {
+                    let std::net::IpAddr::V4(v4) = ip_net.addr else {
+                        continue;
+                    };
+                    if v4.is_loopback() || v4.is_link_local() || v4.is_unspecified() {
                         continue;
                     }
-                    if self.bind_address == "127.0.0.1" || self.bind_address == "::1" {
-                        continue;
-                    }
-                    let name = item["name"].as_str().unwrap_or_default();
-                    let desc = format!(
-                        "{} {}",
-                        name,
-                        item["description"].as_str().unwrap_or_default()
-                    )
-                    .to_lowercase();
-                    let transport = classify_interface(&desc);
                     status.usb_tether_detected |= transport == ConnectionTransport::UsbRndis;
                     status.bluetooth_pan_detected |= transport == ConnectionTransport::BluetoothPan;
                     status.endpoints.push(TransportEndpoint {
                         transport,
-                        label: name.into(),
-                        url: format!("http://{ip}:{}", self.port),
-                        interface_name: Some(name.into()),
+                        label: name.clone(),
+                        url: format!("http://{v4}:{}", self.port),
+                        interface_name: Some(name.clone()),
                         available: true,
                         recommended: false,
                         secure_context: false,
@@ -244,9 +233,9 @@ impl TransportProbe {
 }
 pub fn classify_interface(description: &str) -> ConnectionTransport {
     let d = description.to_lowercase();
-    if d.contains("rndis") || d.contains("ncm") || d.contains("remote ndis") {
+    if d.contains("rndis") || d.contains("ncm") || d.contains("remote ndis") || d.contains("usb") {
         ConnectionTransport::UsbRndis
-    } else if d.contains("bluetooth") || d.contains("personal area") {
+    } else if d.contains("bluetooth") || d.contains("personal area") || d.contains("蓝牙") {
         ConnectionTransport::BluetoothPan
     } else {
         ConnectionTransport::LanWifi

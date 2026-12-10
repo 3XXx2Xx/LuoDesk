@@ -17,6 +17,16 @@ use tokio::sync::Mutex;
 
 const RUN_REG_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
 const RUN_REG_NAME: &str = "LuoDesk";
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+#[cfg(windows)]
+fn silent_command(program: &str) -> Command {
+    use std::os::windows::process::CommandExt;
+    let mut cmd = Command::new(program);
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd
+}
 
 struct DesktopInner {
     handle: Option<AppServerHandle>,
@@ -119,7 +129,7 @@ fn resolve_db_path() -> String {
 fn is_autostart_enabled() -> bool {
     #[cfg(windows)]
     {
-        Command::new("reg")
+        silent_command("reg")
             .args(["query", RUN_REG_KEY, "/v", RUN_REG_NAME])
             .output()
             .map(|o| o.status.success())
@@ -136,8 +146,8 @@ fn set_windows_autostart(enabled: bool) -> Result<bool, String> {
     {
         if enabled {
             let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-            let value = format!("\"{}\"", exe.display());
-            let out = Command::new("reg")
+            let value = format!("\"{}\" --silent", exe.display());
+            let out = silent_command("reg")
                 .args([
                     "add",
                     RUN_REG_KEY,
@@ -156,7 +166,7 @@ fn set_windows_autostart(enabled: bool) -> Result<bool, String> {
             }
             Ok(true)
         } else {
-            let _ = Command::new("reg")
+            let _ = silent_command("reg")
                 .args(["delete", RUN_REG_KEY, "/v", RUN_REG_NAME, "/f"])
                 .output();
             Ok(false)
@@ -432,6 +442,13 @@ pub fn run() {
                 tray_builder = tray_builder.icon(icon.clone());
             }
             tray_builder.build(app)?;
+
+            let start_silent = std::env::args().any(|a| a == "--silent" || a == "--minimized");
+            if !start_silent {
+                show_main_window(app.handle());
+            } else {
+                boot_state.log("已按静默模式启动（最小化至系统托盘，双击/左键托盘图标可打开面板）");
+            }
 
             let startup = boot_state.clone();
             tauri::async_runtime::spawn(async move {

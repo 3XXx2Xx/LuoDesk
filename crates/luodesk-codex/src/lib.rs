@@ -261,7 +261,40 @@ impl CodexAdapter {
             turns: Arc::default(),
             _child: None,
         };
-        let result=async{let executable=locate_codex().ok_or_else(||unavailable("codex executable not found in PATH or installation locations"))?;let mut child=Command::new(executable).arg("app-server").stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).kill_on_drop(true).spawn().map_err(unavailable)?;let reader=child.stdout.take().ok_or_else(||unavailable("missing stdout"))?;let writer=child.stdin.take().ok_or_else(||unavailable("missing stdin"))?;let(rpc,notifications)=RpcClient::from_io(reader,writer);adapter._child=Some(child);adapter.rpc=Some(rpc.clone());rpc.request("initialize",json!({"clientInfo":{"name":"luodesk","title":"LuoDesk","version":"0.1.0"},"capabilities":{"experimentalApi":true}})).await?;rpc.notify("initialized",json!({})).await?;adapter.listen(notifications);Ok::<(),ApiError>(())}.await;
+        let result = async {
+            let executable = locate_codex().ok_or_else(|| {
+                unavailable("codex executable not found in PATH or installation locations")
+            })?;
+            let mut cmd = Command::new(executable);
+            cmd.arg("app-server")
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null())
+                .kill_on_drop(true);
+            #[cfg(windows)]
+            cmd.creation_flags(0x0800_0000);
+            let mut child = cmd.spawn().map_err(unavailable)?;
+            let reader = child
+                .stdout
+                .take()
+                .ok_or_else(|| unavailable("missing stdout"))?;
+            let writer = child
+                .stdin
+                .take()
+                .ok_or_else(|| unavailable("missing stdin"))?;
+            let (rpc, notifications) = RpcClient::from_io(reader, writer);
+            adapter._child = Some(child);
+            adapter.rpc = Some(rpc.clone());
+            rpc.request(
+                "initialize",
+                json!({"clientInfo":{"name":"luodesk","title":"LuoDesk","version":"0.1.0"},"capabilities":{"experimentalApi":true}}),
+            )
+            .await?;
+            rpc.notify("initialized", json!({})).await?;
+            adapter.listen(notifications);
+            Ok::<(), ApiError>(())
+        }
+        .await;
         let mut s = adapter.status.lock().expect("status lock");
         match result {
             Ok(()) => s.connection_state = AgentConnectionState::Connected,

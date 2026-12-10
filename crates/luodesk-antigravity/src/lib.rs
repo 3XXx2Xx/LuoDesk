@@ -286,21 +286,22 @@ impl AgentAdapter for AntigravityAdapter {
                 "conversation already running",
             ));
         }
-        let mut child = Command::new(cli)
-            .args([
-                "--output-format",
-                "stream-json",
-                "--conversation",
-                id,
-                "--print",
-                content,
-            ])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .kill_on_drop(true)
-            .spawn()
-            .map_err(error)?;
+        let mut cmd = Command::new(cli);
+        cmd.args([
+            "--output-format",
+            "stream-json",
+            "--conversation",
+            id,
+            "--print",
+            content,
+        ])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+        #[cfg(windows)]
+        cmd.creation_flags(0x0800_0000);
+        let mut child = cmd.spawn().map_err(error)?;
         let stdout = child
             .stdout
             .take()
