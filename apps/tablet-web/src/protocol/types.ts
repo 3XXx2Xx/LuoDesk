@@ -237,6 +237,7 @@ export interface SystemMetrics {
   uptimeSeconds: number;
   cpuUsagePercent: number;
   cpuName: string;
+  cpuTempCelsius?: number;
   memoryUsedMb: number;
   memoryTotalMb: number;
   gpuName?: string;

@@ -375,6 +375,8 @@ pub struct SystemMetrics {
     pub uptime_seconds: u64,
     pub cpu_usage_percent: f32,
     pub cpu_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_temp_celsius: Option<f32>,
     pub memory_used_mb: f64,
     pub memory_total_mb: f64,
     #[serde(skip_serializing_if = "Option::is_none")]

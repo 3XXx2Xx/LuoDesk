@@ -2,7 +2,7 @@
 use luodesk_core::StateStore;
 use luodesk_protocol::*;
 use std::{path::PathBuf, time::Instant};
-use sysinfo::{Networks, ProcessesToUpdate, System};
+use sysinfo::{Components, Networks, ProcessesToUpdate, System};
 use tokio::process::Command;
 fn now() -> i64 {
     std::time::SystemTime::now()
@@ -10,9 +10,72 @@ fn now() -> i64 {
         .unwrap_or_default()
         .as_millis() as i64
 }
+#[derive(Clone, Default)]
+struct GpuSample {
+    name: Option<String>,
+    usage_percent: Option<f32>,
+    temp_celsius: Option<f32>,
+}
+
+fn find_nvidia_smi() -> Option<PathBuf> {
+    let exe = if cfg!(windows) {
+        "nvidia-smi.exe"
+    } else {
+        "nvidia-smi"
+    };
+    if let Some(found) = find_executable(exe) {
+        return Some(found);
+    }
+    #[cfg(windows)]
+    {
+        for candidate in [
+            r"C:\Windows\System32\nvidia-smi.exe",
+            r"C:\Program Files\NVIDIA Corporation\NVSMI\nvidia-smi.exe",
+        ] {
+            let p = PathBuf::from(candidate);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+fn query_nvidia_gpu(nvidia_smi: &std::path::Path) -> Option<GpuSample> {
+    let mut cmd = std::process::Command::new(nvidia_smi);
+    cmd.args([
+        "--query-gpu=name,utilization.gpu,temperature.gpu",
+        "--format=csv,noheader,nounits",
+    ]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let out = cmd.output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let line = text.lines().find(|l| !l.trim().is_empty())?;
+    let parts: Vec<&str> = line.split(',').map(str::trim).collect();
+    if parts.len() < 3 {
+        return None;
+    }
+    Some(GpuSample {
+        name: (!parts[0].is_empty()).then(|| parts[0].to_owned()),
+        usage_percent: parts[1].parse::<f32>().ok(),
+        temp_celsius: parts[2].parse::<f32>().ok(),
+    })
+}
+
 pub struct MetricsCollector {
     system: System,
     networks: Networks,
+    components: Components,
+    nvidia_smi: Option<PathBuf>,
+    last_gpu_poll: Option<Instant>,
+    cached_gpu: GpuSample,
     last: Instant,
 }
 impl Default for MetricsCollector {
@@ -20,16 +83,58 @@ impl Default for MetricsCollector {
         Self {
             system: System::new_all(),
             networks: Networks::new_with_refreshed_list(),
+            components: Components::new_with_refreshed_list(),
+            nvidia_smi: find_nvidia_smi(),
+            last_gpu_poll: None,
+            cached_gpu: GpuSample::default(),
             last: Instant::now(),
         }
     }
 }
 impl MetricsCollector {
+    fn sample_cpu_temp(&mut self) -> Option<f32> {
+        self.components.refresh(true);
+        let mut fallback: Option<f32> = None;
+        for c in &self.components {
+            let Some(temp) = c.temperature() else {
+                continue;
+            };
+            if !(10.0..=115.0).contains(&temp) {
+                continue;
+            }
+            let label = c.label().to_lowercase();
+            if label.contains("cpu") || label.contains("package") || label.contains("core") {
+                return Some(temp);
+            }
+            if fallback.is_none() {
+                fallback = Some(temp);
+            }
+        }
+        fallback
+    }
+
+    fn refresh_gpu(&mut self) {
+        let due = self
+            .last_gpu_poll
+            .is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(4));
+        if !due {
+            return;
+        }
+        self.last_gpu_poll = Some(Instant::now());
+        if let Some(smi) = self.nvidia_smi.clone()
+            && let Some(sample) = query_nvidia_gpu(&smi)
+        {
+            self.cached_gpu = sample;
+        }
+    }
+
     pub fn sample(&mut self) -> SystemMetrics {
         self.system.refresh_cpu_all();
         self.system.refresh_memory();
         self.system.refresh_processes(ProcessesToUpdate::All, true);
         self.networks.refresh(true);
+        let cpu_temp_celsius = self.sample_cpu_temp();
+        self.refresh_gpu();
         let elapsed = self.last.elapsed().as_secs_f64().max(0.001);
         self.last = Instant::now();
         let (rx, tx) = self.networks.iter().fold((0u64, 0u64), |(r, t), (_, n)| {
@@ -46,11 +151,12 @@ impl MetricsCollector {
                 .first()
                 .map(|c| c.brand().to_owned())
                 .unwrap_or_default(),
+            cpu_temp_celsius,
             memory_used_mb: self.system.used_memory() as f64 / 1048576.0,
             memory_total_mb: self.system.total_memory() as f64 / 1048576.0,
-            gpu_name: None,
-            gpu_usage_percent: None,
-            gpu_temp_celsius: None,
+            gpu_name: self.cached_gpu.name.clone(),
+            gpu_usage_percent: self.cached_gpu.usage_percent,
+            gpu_temp_celsius: self.cached_gpu.temp_celsius,
             net_rx_bytes_per_sec: rx as f64 / elapsed,
             net_tx_bytes_per_sec: tx as f64 / elapsed,
             server_rss_mb: sysinfo::get_current_pid()

@@ -376,6 +376,13 @@ impl AntigravityAdapter {
             }
             let id = entry.file_name().to_string_lossy().into_owned();
             let meta = summaries_db.get(&id);
+            let has_transcript = entry
+                .path()
+                .join(".system_generated/logs/transcript.jsonl")
+                .is_file();
+            if meta.is_none() && !has_transcript {
+                continue;
+            }
             let protected = self.protection.contains(&id);
             if !protected && meta.is_some_and(|m| m.is_child) {
                 continue;

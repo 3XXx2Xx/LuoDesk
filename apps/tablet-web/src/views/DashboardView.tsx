@@ -2,11 +2,14 @@ import React, { useMemo } from "react";
 import {
   Activity,
   AlertCircle,
+  ArrowDownUp,
   ArrowUpRight,
   Bot,
   Cable,
+  Cpu,
   Disc3,
   Folder,
+  Gauge,
   HardDrive,
   Lock,
   Pause,
@@ -16,7 +19,7 @@ import {
   SkipBack,
   SkipForward,
   Sparkles,
-  Wifi,
+  Thermometer,
 } from "lucide-react";
 import { GlassButton, GlassPill, GlassSurface } from "../design-system";
 import { useApp } from "../state/AppContext";
@@ -153,13 +156,21 @@ export const DashboardView: React.FC = () => {
 
   const previewLines = useMemo(() => {
     if (lyricLines.length === 0) return [];
-    const center = Math.max(0, activeLyricIdx);
-    const start = Math.max(0, center - 1);
-    const end = Math.min(lyricLines.length, start + 4);
-    return lyricLines.slice(start, end).map((line, i) => ({
-      line,
-      isActive: start + i === activeLyricIdx,
-    }));
+    const totalVisible = 10;
+    const active = Math.max(0, activeLyricIdx);
+    const maxStart = Math.max(0, lyricLines.length - totalVisible);
+    const start = Math.min(maxStart, Math.max(0, active - 4));
+    const end = Math.min(lyricLines.length, start + totalVisible);
+    return lyricLines.slice(start, end).map((line, i) => {
+      const realIdx = start + i;
+      const distance = Math.abs(realIdx - active);
+      return {
+        line,
+        realIdx,
+        isActive: realIdx === activeLyricIdx,
+        distance,
+      };
+    });
   }, [lyricLines, activeLyricIdx]);
 
   if (!isLiveOrDemo) {
@@ -232,45 +243,59 @@ export const DashboardView: React.FC = () => {
           </GlassButton>
         </div>
 
-        <div className="dash-music-body">
-          <div className="dash-album-wrap">
-            <div className="dash-album-halo" aria-hidden="true" />
-            {coverUrl ? (
-              <img src={coverUrl} alt={music.album || music.title} className="dash-album-art" />
-            ) : (
-              <div className="dash-album-placeholder">
-                <Disc3 size={48} />
-              </div>
-            )}
-          </div>
+        <div className="dash-music-stage">
+          {/* Left sub-column: Title + Artist above large rounded-square Album Art */}
+          <div className="dash-music-left">
+            <div className="dash-music-titles">
+              <h1 className="dash-track-title" title={music.title}>
+                {music.title || "等待桌面端音频"}
+              </h1>
+              <p className="dash-track-sub" title={music.artist}>
+                {music.artist || "连接网易云音乐或系统 SMTC 媒体"}
+                {music.album ? ` · ${music.album}` : ""}
+              </p>
+            </div>
 
-          <div className="dash-music-meta">
-            <h1 className="dash-track-title">{music.title || "等待桌面端音频"}</h1>
-            <p className="dash-track-sub">
-              {music.artist || "连接网易云音乐或系统 SMTC 媒体"}
-              {music.album ? ` · ${music.album}` : ""}
-            </p>
-
-            {/* Live synced lyric preview */}
-            <div className="dash-lyric-preview" onClick={() => setActiveView("music")}>
-              {previewLines.length > 0 ? (
-                previewLines.map(({ line, isActive }, idx) => (
-                  <div
-                    key={`${line.startMs}-${idx}`}
-                    className={`dash-lyric-line ${isActive ? "is-active" : ""}`}
-                  >
-                    <p className="dash-lyric-main">{line.text}</p>
-                    {isActive && line.translatedText && (
-                      <p className="dash-lyric-trans">{line.translatedText}</p>
-                    )}
-                  </div>
-                ))
+            <div className="dash-album-wrap is-large">
+              <div className="dash-album-halo" aria-hidden="true" />
+              {coverUrl ? (
+                <img src={coverUrl} alt={music.album || music.title} className="dash-album-art" />
               ) : (
-                <p className="dash-lyric-empty">
-                  {music.connected ? "暂无同步歌词，点击进入沉浸舞台" : "播放音乐后自动匹配网易云逐字歌词"}
-                </p>
+                <div className="dash-album-placeholder">
+                  <Disc3 size={52} />
+                </div>
               )}
             </div>
+          </div>
+
+          {/* Right sub-column: Borderless open multi-line synced lyric waterfall */}
+          <div
+            className="dash-lyric-waterfall"
+            onClick={() => setActiveView("music")}
+            role="button"
+            tabIndex={0}
+            aria-label="点击进入全屏沉浸歌词舞台"
+            onKeyDown={(e) => {
+              if (e.key === "Enter" || e.key === " ") setActiveView("music");
+            }}
+          >
+            {previewLines.length > 0 ? (
+              previewLines.map(({ line, realIdx, isActive, distance }) => (
+                <div
+                  key={`${line.startMs}-${realIdx}`}
+                  className={`dash-wf-line ${isActive ? "is-active" : distance <= 2 ? "is-near" : "is-far"}`}
+                >
+                  <p className="dash-wf-main">{line.text}</p>
+                  {isActive && line.translatedText && (
+                    <p className="dash-wf-trans">{line.translatedText}</p>
+                  )}
+                </div>
+              ))
+            ) : (
+              <p className="dash-lyric-empty">
+                {music.connected ? "暂无同步歌词，点击进入沉浸舞台" : "播放音乐后自动匹配网易云逐字歌词"}
+              </p>
+            )}
           </div>
         </div>
 
@@ -296,6 +321,7 @@ export const DashboardView: React.FC = () => {
               }}
             >
               <div className="dash-progress-fill" style={{ width: `${progressPct}%` }} />
+              <span className="dash-progress-thumb" style={{ left: `${progressPct}%` }} />
             </div>
             <span className="dash-time-code">{formatDurationMs(music.durationMs)}</span>
           </div>
@@ -453,36 +479,58 @@ export const DashboardView: React.FC = () => {
           )}
         </div>
 
-        {/* Restrained System Telemetry Strip */}
-        <GlassSurface elevation="base" rounded="xl" className="dash-telemetry-strip">
-          <div className="telemetry-item">
-            <span className="telemetry-label">
-              <Activity size={13} /> CPU
-            </span>
-            <strong>{sys.cpuUsagePercent.toFixed(0)}%</strong>
-          </div>
-          <div className="telemetry-item">
-            <span className="telemetry-label">
-              <HardDrive size={13} /> RAM
-            </span>
-            <strong>
-              {memGbUsed}/{memGbTotal}G
-            </strong>
-          </div>
-          {sys.gpuUsagePercent !== undefined && (
-            <div className="telemetry-item">
-              <span className="telemetry-label">GPU</span>
+        {/* 2x3 Hardware Telemetry Card: CPU / CPU Temp / GPU / GPU Temp / RAM / NET */}
+        <GlassSurface elevation="elevated" rounded="xl" className="dash-telemetry-card">
+          <div className="dash-telemetry-grid">
+            <div className="telemetry-cell">
+              <span className="telemetry-label">
+                <Cpu size={13} /> CPU
+              </span>
+              <strong>{sys.cpuUsagePercent.toFixed(0)}%</strong>
+            </div>
+            <div className="telemetry-cell">
+              <span className="telemetry-label">
+                <Activity size={13} /> CPU温度
+              </span>
               <strong>
-                {sys.gpuUsagePercent.toFixed(0)}%
-                {sys.gpuTempCelsius !== undefined ? ` · ${sys.gpuTempCelsius}°C` : ""}
+                {sys.cpuTempCelsius !== undefined ? `${Math.round(sys.cpuTempCelsius)}°C` : "--"}
               </strong>
             </div>
-          )}
-          <div className="telemetry-item">
-            <span className="telemetry-label">
-              <Wifi size={13} /> NET
-            </span>
-            <strong>↓{formatRate(sys.netRxBytesPerSec)}</strong>
+
+            <div className="telemetry-cell" title={sys.gpuName || "GPU"}>
+              <span className="telemetry-label">
+                <Gauge size={13} /> GPU
+              </span>
+              <strong>
+                {sys.gpuUsagePercent !== undefined ? `${Math.round(sys.gpuUsagePercent)}%` : "--"}
+              </strong>
+            </div>
+            <div className="telemetry-cell">
+              <span className="telemetry-label">
+                <Thermometer size={13} /> GPU温度
+              </span>
+              <strong>
+                {sys.gpuTempCelsius !== undefined ? `${Math.round(sys.gpuTempCelsius)}°C` : "--"}
+              </strong>
+            </div>
+
+            <div className="telemetry-cell">
+              <span className="telemetry-label">
+                <HardDrive size={13} /> RAM
+              </span>
+              <strong>
+                {memGbUsed} / {memGbTotal}G
+              </strong>
+            </div>
+            <div className="telemetry-cell">
+              <span className="telemetry-label">
+                <ArrowDownUp size={13} /> NET
+              </span>
+              <strong className="telemetry-net-val">
+                <span>↓ {formatRate(sys.netRxBytesPerSec)}</span>
+                <span>↑ {formatRate(sys.netTxBytesPerSec)}</span>
+              </strong>
+            </div>
           </div>
         </GlassSurface>
       </div>
