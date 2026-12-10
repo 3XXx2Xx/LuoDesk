@@ -144,14 +144,17 @@ function buildSoftCoverTile(img: HTMLImageElement): HTMLCanvasElement | null {
   }
 }
 
+const FIXED_WALLPAPER_URL = "/user-wallpaper.jpg";
+
 export const LiquidGlassCanvas: React.FC<LiquidGlassCanvasProps> = ({ paused = false }) => {
   const { palette, qualitySpec, coverUrl, nightDim } = useTheme();
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const coverCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const coverTileRef = useRef<HTMLCanvasElement | null>(null);
   const [hasCoverTile, setHasCoverTile] = React.useState(false);
+  const [fixedWallpaperOk, setFixedWallpaperOk] = React.useState(true);
 
-  const showFlowingCover = Boolean(coverUrl) && !palette.isLight;
+  const showFlowingCover = !fixedWallpaperOk && Boolean(coverUrl) && !palette.isLight;
 
   useEffect(() => {
     if (!showFlowingCover || !coverUrl) {
@@ -471,7 +474,17 @@ export const LiquidGlassCanvas: React.FC<LiquidGlassCanvasProps> = ({ paused = f
 
   return (
     <div className="lg-ambient-stage" aria-hidden="true">
-      {useCoverCanvas ? (
+      {fixedWallpaperOk ? (
+        <>
+          <img
+            src={FIXED_WALLPAPER_URL}
+            alt=""
+            className="lg-fixed-wallpaper"
+            onError={() => setFixedWallpaperOk(false)}
+          />
+          <div className="lg-fixed-wallpaper-veil" />
+        </>
+      ) : useCoverCanvas ? (
         <canvas ref={coverCanvasRef} className="lg-ambient-canvas" />
       ) : qualitySpec.enableWebGL && !paused ? (
         <canvas ref={canvasRef} className="lg-ambient-canvas" />

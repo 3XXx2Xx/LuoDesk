@@ -33,6 +33,9 @@ apps/desktop/src-tauri/target/
 Thumbs.db
 desktop.ini
 
+# Local personal wallpapers (never committed to git)
+apps/tablet-web/public/user-wallpaper.*
+
 # Workflow / scratch / release bundles
 .workflow/
 .worktrees/

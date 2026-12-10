@@ -39,7 +39,7 @@ function loadStoredTheme(): ThemeId {
   } catch {
     // ignore storage errors
   }
-  return "album-adaptive";
+  return "luo-cyan";
 }
 
 function loadStoredQuality(): VisualQuality {
