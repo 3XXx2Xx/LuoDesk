@@ -51,7 +51,7 @@ mod native {
     };
     use windows::{
         Win32::{
-            Foundation::{BOOL, COLORREF, CloseHandle, HANDLE, HWND, LPARAM, RECT},
+            Foundation::{BOOL, COLORREF, CloseHandle, HANDLE, HWND, LPARAM, POINT, RECT},
             System::{
                 Diagnostics::ToolHelp::{
                     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
@@ -59,8 +59,8 @@ mod native {
                 },
                 SystemInformation::GetTickCount,
                 Threading::{
-                    OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
-                    QueryFullProcessImageNameW,
+                    AttachThreadInput, GetCurrentThreadId, OpenProcess, PROCESS_NAME_WIN32,
+                    PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
                 },
             },
             UI::{
@@ -241,12 +241,15 @@ mod native {
     }
     struct Guard {
         generation: u64,
+        pid: u32,
         main: usize,
+        shadows: Vec<usize>,
         layers: Vec<Layer>,
         was_hidden: bool,
         was_iconic: bool,
         was_front: bool,
         fg_before: usize,
+        z_anchor: usize,
     }
     impl Drop for Guard {
         fn drop(&mut self) {
@@ -255,6 +258,110 @@ mod native {
             }
         }
     }
+
+    unsafe fn window_class(hwnd: HWND) -> String {
+        let mut class = [0u16; 128];
+        let len = unsafe { GetClassNameW(hwnd, &mut class) };
+        String::from_utf16_lossy(&class[..len.max(0) as usize])
+    }
+
+    /// Distinguish a real user click on CloudMusic/taskbar from normal typing/mouse use in another app.
+    unsafe fn user_clicked_cloudmusic_or_taskbar(cm_pid: u32) -> bool {
+        let mut input = LASTINPUTINFO {
+            cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
+            ..Default::default()
+        };
+        let recent_input = unsafe {
+            GetLastInputInfo(&mut input).as_bool()
+                && GetTickCount().wrapping_sub(input.dwTime) <= 250
+        };
+        if !recent_input {
+            return false;
+        }
+        let mut pt = POINT::default();
+        if unsafe { GetCursorPos(&mut pt) }.is_err() {
+            return false;
+        }
+        let under = unsafe { WindowFromPoint(pt) };
+        if under.0.is_null() {
+            return false;
+        }
+        let root = unsafe { GetAncestor(under, GA_ROOT) };
+        let target = if root.0.is_null() { under } else { root };
+        let mut pid = 0u32;
+        unsafe {
+            GetWindowThreadProcessId(target, Some(&mut pid));
+        }
+        if pid == cm_pid {
+            return true;
+        }
+        let cls = unsafe { window_class(target) };
+        matches!(
+            cls.as_str(),
+            "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "NotifyIconOverflowWindow"
+        )
+    }
+
+    /// Find the closest non-CloudMusic visible window directly above `hwnd` in Z-order.
+    unsafe fn capture_z_anchor(hwnd: HWND, cm_pid: u32) -> usize {
+        let mut cur = unsafe { GetWindow(hwnd, GW_HWNDPREV) }.ok();
+        let mut hops = 0;
+        while let Some(prev) = cur.filter(|h| !h.0.is_null()) {
+            hops += 1;
+            if hops > 64 {
+                break;
+            }
+            let mut pid = 0u32;
+            unsafe {
+                GetWindowThreadProcessId(prev, Some(&mut pid));
+            }
+            if pid != cm_pid && unsafe { IsWindowVisible(prev).as_bool() } {
+                return prev.0 as usize;
+            }
+            cur = unsafe { GetWindow(prev, GW_HWNDPREV) }.ok();
+        }
+        0
+    }
+
+    /// Reliably return focus to the user's previous foreground window across Windows foreground lock.
+    unsafe fn restore_foreground(target: HWND) {
+        if target.0.is_null() || unsafe { !IsWindow(target).as_bool() } {
+            return;
+        }
+        let current_fg = unsafe { GetForegroundWindow() };
+        if current_fg == target {
+            return;
+        }
+        let our_tid = unsafe { GetCurrentThreadId() };
+        let fg_tid = if !current_fg.0.is_null() {
+            unsafe { GetWindowThreadProcessId(current_fg, None) }
+        } else {
+            0
+        };
+        let target_tid = unsafe { GetWindowThreadProcessId(target, None) };
+        let attached_fg = fg_tid != 0
+            && fg_tid != our_tid
+            && unsafe { AttachThreadInput(our_tid, fg_tid, true).as_bool() };
+        let attached_target = target_tid != 0
+            && target_tid != our_tid
+            && target_tid != fg_tid
+            && unsafe { AttachThreadInput(our_tid, target_tid, true).as_bool() };
+        unsafe {
+            let _ = BringWindowToTop(target);
+            let _ = SetForegroundWindow(target);
+        }
+        if attached_target {
+            unsafe {
+                let _ = AttachThreadInput(our_tid, target_tid, false);
+            }
+        }
+        if attached_fg {
+            unsafe {
+                let _ = AttachThreadInput(our_tid, fg_tid, false);
+            }
+        }
+    }
+
     // Ownership changes and restoration share the same lock. An old thread can
     // never restore a new owner's transparency, including on thread-spawn failure.
     fn finish(generation: u64) {
@@ -275,8 +382,11 @@ mod native {
         let hwnd = main.handle();
         let hidden = unsafe { !IsWindowVisible(hwnd).as_bool() };
         let iconic = unsafe { IsIconic(hwnd).as_bool() };
+        let foreground = unsafe { GetForegroundWindow() };
+        let was_front = foreground == hwnd;
         let inherited = slot.as_ref().is_some_and(|g| g.main == main.hwnd);
-        if !hidden && !iconic && !inherited {
+        // Only skip guarding if CloudMusic is already visible and active in the foreground.
+        if !hidden && !iconic && was_front && !inherited {
             return Ok(None);
         }
         let generation = GUARD_GEN.fetch_add(1, Ordering::SeqCst) + 1;
@@ -285,30 +395,40 @@ mod native {
             slot.as_mut().expect("guard owner").generation = generation;
         } else {
             *slot = None;
-            let foreground = unsafe { GetForegroundWindow() };
+            let z_anchor = if !hidden && !iconic {
+                unsafe { capture_z_anchor(hwnd, main.pid) }
+            } else {
+                0
+            };
             let mut guard = Guard {
                 generation,
+                pid: main.pid,
                 main: main.hwnd,
+                shadows: shadows.iter().map(|s| s.hwnd).collect(),
                 layers: Vec::new(),
                 was_hidden: hidden,
                 was_iconic: iconic,
-                was_front: foreground == hwnd,
+                was_front,
                 fg_before: foreground.0 as usize,
+                z_anchor,
             };
-            for window in std::iter::once(main).chain(shadows) {
-                unsafe {
-                    let exstyle = GetWindowLongW(window.handle(), GWL_EXSTYLE);
-                    guard.layers.push(Layer {
-                        hwnd: window.hwnd,
-                        exstyle,
-                    });
-                    SetWindowLongW(
-                        window.handle(),
-                        GWL_EXSTYLE,
-                        exstyle | WS_EX_LAYERED.0 as i32,
-                    );
-                    SetLayeredWindowAttributes(window.handle(), COLORREF(0), 0, LWA_ALPHA)
-                        .map_err(error)?;
+            // Only make the window transparent when it was hidden/minimized before seek.
+            if hidden || iconic {
+                for window in std::iter::once(main).chain(shadows) {
+                    unsafe {
+                        let exstyle = GetWindowLongW(window.handle(), GWL_EXSTYLE);
+                        guard.layers.push(Layer {
+                            hwnd: window.hwnd,
+                            exstyle,
+                        });
+                        SetWindowLongW(
+                            window.handle(),
+                            GWL_EXSTYLE,
+                            exstyle | WS_EX_LAYERED.0 as i32,
+                        );
+                        SetLayeredWindowAttributes(window.handle(), COLORREF(0), 0, LWA_ALPHA)
+                            .map_err(error)?;
+                    }
                 }
             }
             *slot = Some(guard);
@@ -337,30 +457,59 @@ mod native {
                             }
                             let visible = IsWindowVisible(hwnd).as_bool();
                             let iconic = IsIconic(hwnd).as_bool();
-                            if (g.was_hidden && visible) || (g.was_iconic && visible && !iconic) {
-                                let mut input = LASTINPUTINFO {
-                                    cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
-                                    ..Default::default()
-                                };
-                                if GetLastInputInfo(&mut input).as_bool()
-                                    && GetTickCount().wrapping_sub(input.dwTime) <= 350
-                                {
+                            let fg_now = GetForegroundWindow();
+                            let stole_fg = !g.was_front
+                                && (fg_now == hwnd || g.shadows.contains(&(fg_now.0 as usize)));
+                            let popped_up = (g.was_hidden && visible)
+                                || (g.was_iconic && visible && !iconic)
+                                || stole_fg;
+                            if popped_up {
+                                if user_clicked_cloudmusic_or_taskbar(g.pid) {
                                     break;
                                 }
-                                let _ = ShowWindow(
-                                    hwnd,
-                                    if g.was_hidden {
-                                        SW_HIDE
+                                if g.was_hidden || g.was_iconic {
+                                    let _ = ShowWindow(
+                                        hwnd,
+                                        if g.was_hidden {
+                                            SW_HIDE
+                                        } else {
+                                            SW_SHOWMINNOACTIVE
+                                        },
+                                    );
+                                    for &sh in &g.shadows {
+                                        let _ = ShowWindow(HWND(sh as *mut _), SW_HIDE);
+                                    }
+                                } else {
+                                    let insert_after = if g.z_anchor != 0
+                                        && IsWindow(HWND(g.z_anchor as *mut _)).as_bool()
+                                    {
+                                        HWND(g.z_anchor as *mut _)
                                     } else {
-                                        SW_SHOWMINNOACTIVE
-                                    },
-                                );
-                                // The shadow can be independently shown by CloudMusic.
-                                for layer in g.layers.iter().filter(|w| w.hwnd != g.main) {
-                                    let _ = ShowWindow(HWND(layer.hwnd as *mut _), SW_HIDE);
+                                        HWND_BOTTOM
+                                    };
+                                    let _ = SetWindowPos(
+                                        hwnd,
+                                        insert_after,
+                                        0,
+                                        0,
+                                        0,
+                                        0,
+                                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                                    );
+                                    for &sh in &g.shadows {
+                                        let _ = SetWindowPos(
+                                            HWND(sh as *mut _),
+                                            hwnd,
+                                            0,
+                                            0,
+                                            0,
+                                            0,
+                                            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                                        );
+                                    }
                                 }
                                 if !g.was_front && g.fg_before != 0 {
-                                    let _ = SetForegroundWindow(HWND(g.fg_before as *mut _));
+                                    restore_foreground(HWND(g.fg_before as *mut _));
                                 }
                                 saw_popup = true;
                                 quiet = Instant::now();
@@ -368,12 +517,17 @@ mod native {
                         }
                         if start.elapsed() >= Duration::from_millis(8000)
                             || (saw_popup && quiet.elapsed() >= Duration::from_millis(1500))
-                            || (!saw_popup && start.elapsed() >= Duration::from_millis(3200))
+                            || (!saw_popup && start.elapsed() >= Duration::from_millis(3500))
                         {
                             break;
                         }
                     }
-                    std::thread::sleep(Duration::from_millis(20));
+                    let sleep_ms = if start.elapsed() < Duration::from_millis(3500) {
+                        5
+                    } else {
+                        25
+                    };
+                    std::thread::sleep(Duration::from_millis(sleep_ms));
                 }
             })
         {
@@ -410,15 +564,7 @@ mod native {
                         })
                         .collect();
                     if !visible_cm.is_empty() {
-                        let mut input = LASTINPUTINFO {
-                            cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
-                            ..Default::default()
-                        };
-                        let user_active = unsafe {
-                            GetLastInputInfo(&mut input).as_bool()
-                                && GetTickCount().wrapping_sub(input.dwTime) <= 350
-                        };
-                        if user_active {
+                        if unsafe { user_clicked_cloudmusic_or_taskbar(pid) } {
                             break;
                         }
                         for w in visible_cm {
@@ -428,7 +574,7 @@ mod native {
                         }
                         if fg_before != 0 {
                             unsafe {
-                                let _ = SetForegroundWindow(HWND(fg_before as *mut _));
+                                restore_foreground(HWND(fg_before as *mut _));
                             }
                         }
                         saw_popup = true;
@@ -436,11 +582,16 @@ mod native {
                     }
                     if start.elapsed() >= Duration::from_millis(8000)
                         || (saw_popup && quiet.elapsed() >= Duration::from_millis(1500))
-                        || (!saw_popup && start.elapsed() >= Duration::from_millis(3200))
+                        || (!saw_popup && start.elapsed() >= Duration::from_millis(3500))
                     {
                         break;
                     }
-                    std::thread::sleep(Duration::from_millis(25));
+                    let sleep_ms = if start.elapsed() < Duration::from_millis(3500) {
+                        5
+                    } else {
+                        25
+                    };
+                    std::thread::sleep(Duration::from_millis(sleep_ms));
                 }
             });
     }
