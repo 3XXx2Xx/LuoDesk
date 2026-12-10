@@ -69,6 +69,43 @@ fn query_nvidia_gpu(nvidia_smi: &std::path::Path) -> Option<GpuSample> {
     })
 }
 
+#[cfg(windows)]
+fn query_windows_pdh_cpu_temp() -> Option<f32> {
+    use std::os::windows::process::CommandExt;
+    let mut cmd = std::process::Command::new("typeperf.exe");
+    cmd.args([
+        "-sc",
+        "1",
+        r"\Thermal Zone Information(*)\High Precision Temperature",
+    ]);
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    let out = cmd.output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut lines = text.lines().map(str::trim).filter(|l| l.starts_with('"'));
+    let _header = lines.next()?;
+    let data = lines.next()?;
+    let mut temps = Vec::new();
+    for field in data.split(',').skip(1) {
+        let cleaned = field.trim().trim_matches('"');
+        if let Ok(raw) = cleaned.parse::<f32>() {
+            let celsius = if (2000.0..=4500.0).contains(&raw) {
+                raw / 10.0 - 273.15
+            } else if (200.0..=450.0).contains(&raw) {
+                raw - 273.15
+            } else {
+                continue;
+            };
+            if (10.0..=115.0).contains(&celsius) {
+                temps.push(celsius);
+            }
+        }
+    }
+    temps.into_iter().next()
+}
+
 pub struct MetricsCollector {
     system: System,
     networks: Networks,
@@ -76,6 +113,8 @@ pub struct MetricsCollector {
     nvidia_smi: Option<PathBuf>,
     last_gpu_poll: Option<Instant>,
     cached_gpu: GpuSample,
+    last_cpu_temp_poll: Option<Instant>,
+    cached_cpu_temp: Option<f32>,
     last: Instant,
 }
 impl Default for MetricsCollector {
@@ -87,6 +126,8 @@ impl Default for MetricsCollector {
             nvidia_smi: find_nvidia_smi(),
             last_gpu_poll: None,
             cached_gpu: GpuSample::default(),
+            last_cpu_temp_poll: None,
+            cached_cpu_temp: None,
             last: Instant::now(),
         }
     }
@@ -110,7 +151,26 @@ impl MetricsCollector {
                 fallback = Some(temp);
             }
         }
-        fallback
+        if fallback.is_some() {
+            return fallback;
+        }
+        #[cfg(windows)]
+        {
+            let due = self
+                .last_cpu_temp_poll
+                .is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(6));
+            if due {
+                self.last_cpu_temp_poll = Some(Instant::now());
+                if let Some(t) = query_windows_pdh_cpu_temp() {
+                    self.cached_cpu_temp = Some(t);
+                }
+            }
+            self.cached_cpu_temp
+        }
+        #[cfg(not(windows))]
+        {
+            None
+        }
     }
 
     fn refresh_gpu(&mut self) {

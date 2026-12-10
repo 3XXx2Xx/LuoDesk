@@ -1,4 +1,6 @@
 import React, { useMemo } from "react";
+import { LyricPlayer } from "@applemusic-like-lyrics/react";
+import "@applemusic-like-lyrics/core/style.css";
 import {
   Activity,
   AlertCircle,
@@ -21,11 +23,31 @@ import {
   Sparkles,
   Thermometer,
 } from "lucide-react";
-import { GlassButton, GlassPill, GlassSurface } from "../design-system";
+import { GlassButton, GlassPill, GlassSurface, useTheme } from "../design-system";
 import { useApp } from "../state/AppContext";
 import { useInterpolatedPosition } from "../hooks/useInterpolatedPosition";
-import { findActiveLyricIndex, formatDurationMs } from "../services/lyricAdapter";
+import {
+  findActiveLyricIndex,
+  formatDurationMs,
+  toAmllLyricLines,
+} from "../services/lyricAdapter";
 import type { AgentWorkState, ApprovalRequestItem, SessionSummary } from "../protocol/types";
+
+class DashAmllBoundary extends React.Component<
+  { fallback: React.ReactNode; children: React.ReactNode },
+  { hasError: boolean }
+> {
+  constructor(props: { fallback: React.ReactNode; children: React.ReactNode }) {
+    super(props);
+    this.state = { hasError: false };
+  }
+  static getDerivedStateFromError() {
+    return { hasError: true };
+  }
+  render() {
+    return this.state.hasError ? this.props.fallback : this.props.children;
+  }
+}
 
 function formatRelativeAge(tsMs: number): string {
   if (!tsMs || tsMs <= 0) return "";
@@ -143,12 +165,21 @@ export const DashboardView: React.FC = () => {
     clockOffsetMs,
   } = useApp();
 
+  const { quality } = useTheme();
   const isLiveOrDemo = connectionStatus === "connected" || demoMode;
   const music = snapshot.music;
   const coverUrl = resolveCoverUrl(music.coverUrl);
   const posMs = useInterpolatedPosition(music, clockOffsetMs, isLiveOrDemo);
 
   const lyricLines = music.lyrics?.lines ?? [];
+  const amllLines = useMemo(
+    () =>
+      toAmllLyricLines(music.lyrics, {
+        showTranslation: true,
+        durationMs: music.durationMs,
+      }),
+    [music.lyrics, music.durationMs],
+  );
   const activeLyricIdx = useMemo(
     () => findActiveLyricIndex(lyricLines, posMs),
     [lyricLines, posMs],
@@ -256,7 +287,16 @@ export const DashboardView: React.FC = () => {
               </p>
             </div>
 
-            <div className="dash-album-wrap is-large">
+            <div
+              className="dash-album-wrap is-large"
+              onClick={() => setActiveView("music")}
+              role="button"
+              tabIndex={0}
+              title="点击进入全屏沉浸歌词舞台"
+              onKeyDown={(e) => {
+                if (e.key === "Enter" || e.key === " ") setActiveView("music");
+              }}
+            >
               <div className="dash-album-halo" aria-hidden="true" />
               {coverUrl ? (
                 <img src={coverUrl} alt={music.album || music.title} className="dash-album-art" />
@@ -268,33 +308,51 @@ export const DashboardView: React.FC = () => {
             </div>
           </div>
 
-          {/* Right sub-column: Borderless open multi-line synced lyric waterfall */}
-          <div
-            className="dash-lyric-waterfall"
-            onClick={() => setActiveView("music")}
-            role="button"
-            tabIndex={0}
-            aria-label="点击进入全屏沉浸歌词舞台"
-            onKeyDown={(e) => {
-              if (e.key === "Enter" || e.key === " ") setActiveView("music");
-            }}
-          >
-            {previewLines.length > 0 ? (
-              previewLines.map(({ line, realIdx, isActive, distance }) => (
-                <div
-                  key={`${line.startMs}-${realIdx}`}
-                  className={`dash-wf-line ${isActive ? "is-active" : distance <= 2 ? "is-near" : "is-far"}`}
-                >
-                  <p className="dash-wf-main">{line.text}</p>
-                  {isActive && line.translatedText && (
-                    <p className="dash-wf-trans">{line.translatedText}</p>
-                  )}
-                </div>
-              ))
+          {/* Right sub-column: Native AMLL LyricPlayer with large auto-wrapping text strictly inside bounds */}
+          <div className="dash-amll-host" aria-label="AMLL 实时同步歌词">
+            {amllLines.length > 0 ? (
+              <DashAmllBoundary
+                fallback={
+                  <div className="dash-lyric-waterfall" onClick={() => setActiveView("music")}>
+                    {previewLines.map(({ line, realIdx, isActive, distance }) => (
+                      <div
+                        key={`${line.startMs}-${realIdx}`}
+                        className={`dash-wf-line ${isActive ? "is-active" : distance <= 2 ? "is-near" : "is-far"}`}
+                      >
+                        <p className="dash-wf-main">{line.text}</p>
+                        {isActive && line.translatedText && (
+                          <p className="dash-wf-trans">{line.translatedText}</p>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                }
+              >
+                <LyricPlayer
+                  className="dash-amll-player"
+                  lyricLines={amllLines}
+                  currentTime={Math.round(posMs)}
+                  playing={music.playbackState === "playing"}
+                  alignAnchor="center"
+                  alignPosition={0.44}
+                  enableSpring={quality !== "eco"}
+                  enableBlur={quality === "ultra"}
+                  enableScale={quality !== "eco"}
+                  wordFadeWidth={0.5}
+                  onLyricLineClick={(ev) => {
+                    const line = amllLines[ev.lineIndex];
+                    if (line) {
+                      void controlMusic({ action: "seek", positionMs: line.startTime });
+                    }
+                  }}
+                />
+              </DashAmllBoundary>
             ) : (
-              <p className="dash-lyric-empty">
-                {music.connected ? "暂无同步歌词，点击进入沉浸舞台" : "播放音乐后自动匹配网易云逐字歌词"}
-              </p>
+              <div className="dash-lyric-empty-wrap" onClick={() => setActiveView("music")}>
+                <p className="dash-lyric-empty">
+                  {music.connected ? "暂无同步歌词，点击进入沉浸舞台" : "播放音乐后自动匹配网易云逐字歌词"}
+                </p>
+              </div>
             )}
           </div>
         </div>
