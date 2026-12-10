@@ -1,0 +1,48 @@
+﻿[workspace]
+resolver = "2"
+members = ["crates/luodesk-*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-only"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+thiserror = "2"
+rusqlite = { version = "0.32", features = ["bundled"] }
+axum = { version = "0.8", features = ["ws", "macros"] }
+tower = { version = "0.5", features = ["util"] }
+tower-http = { version = "0.6", features = ["cors", "fs", "trace"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "native-tls"] }
+sha2 = "0.10"
+hex = "0.4"
+rand = "0.8"
+uuid = { version = "1", features = ["v4"] }
+async-trait = "0.1"
+futures-util = "0.3"
+sysinfo = "0.33"
+clap = { version = "4", features = ["derive"] }
+http-body-util = "0.1"
+tokio-tungstenite = "0.26"
+tempfile = "3"
+windows = { version = "0.58", features = [
+    "Foundation",
+    "Foundation_Collections",
+    "Media_Control",
+    "Storage_Streams",
+    "Win32_System_WinRT",
+] }
+
+luodesk-protocol = { path = "crates/luodesk-protocol" }
+luodesk-storage = { path = "crates/luodesk-storage" }
+luodesk-security = { path = "crates/luodesk-security" }
+luodesk-core = { path = "crates/luodesk-core" }
+luodesk-agent = { path = "crates/luodesk-agent" }
+luodesk-codex = { path = "crates/luodesk-codex" }
+luodesk-antigravity = { path = "crates/luodesk-antigravity" }
+luodesk-music = { path = "crates/luodesk-music" }
+luodesk-system = { path = "crates/luodesk-system" }
+

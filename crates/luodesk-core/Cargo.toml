@@ -1,0 +1,12 @@
+﻿[package]
+name = "luodesk-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+luodesk-protocol.workspace = true
+luodesk-storage.workspace = true
+luodesk-security.workspace = true
+tokio.workspace = true
+uuid.workspace = true

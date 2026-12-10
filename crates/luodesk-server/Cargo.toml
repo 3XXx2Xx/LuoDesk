@@ -1,0 +1,31 @@
+﻿[package]
+name = "luodesk-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+luodesk-protocol.workspace = true
+luodesk-storage.workspace = true
+luodesk-security.workspace = true
+luodesk-core.workspace = true
+luodesk-agent.workspace = true
+luodesk-codex.workspace = true
+luodesk-antigravity.workspace = true
+luodesk-music.workspace = true
+luodesk-system.workspace = true
+axum.workspace = true
+tower-http.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+clap.workspace = true
+
+[dev-dependencies]
+tower.workspace = true
+futures-util.workspace = true
+http-body-util.workspace = true
+tokio-tungstenite.workspace = true
+tempfile.workspace = true
+reqwest.workspace = true
+async-trait.workspace = true
