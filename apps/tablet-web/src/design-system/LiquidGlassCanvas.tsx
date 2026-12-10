@@ -119,7 +119,7 @@ export interface LiquidGlassCanvasProps {
  * WebGL2 fluid ambient light field with Canvas2D fallback & eco static gradient mode.
  */
 export const LiquidGlassCanvas: React.FC<LiquidGlassCanvasProps> = ({ paused = false }) => {
-  const { palette, qualitySpec, nightDim } = useTheme();
+  const { palette, qualitySpec, coverUrl, nightDim } = useTheme();
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const targetColorsRef = useRef({
     bgDeep: hexToRgbNorm(palette.bgDeep),
@@ -315,6 +315,8 @@ export const LiquidGlassCanvas: React.FC<LiquidGlassCanvasProps> = ({ paused = f
     };
   }, [qualitySpec, paused, palette]);
 
+  const showFlowingCover = Boolean(coverUrl) && !palette.isLight;
+
   return (
     <div className="lg-ambient-stage" aria-hidden="true">
       {qualitySpec.enableWebGL && !paused ? (
@@ -326,6 +328,30 @@ export const LiquidGlassCanvas: React.FC<LiquidGlassCanvasProps> = ({ paused = f
             background: `radial-gradient(62% 58% at 24% 26%, ${palette.orbPrimary}44, transparent 70%), radial-gradient(56% 52% at 78% 74%, ${palette.orbSecondary}3c, transparent 72%), linear-gradient(145deg, ${palette.bgDeep}, ${palette.bgMid})`,
           }}
         />
+      )}
+      {showFlowingCover && (
+        <div
+          key={coverUrl}
+          className={`lg-cover-flow-stage ${!qualitySpec.enableWebGL || paused ? "is-paused" : ""}`}
+        >
+          <div
+            className="lg-cover-flow-layer is-base"
+            style={{ backgroundImage: `url("${coverUrl}")` }}
+          />
+          <div
+            className="lg-cover-flow-layer is-drift-a"
+            style={{ backgroundImage: `url("${coverUrl}")` }}
+          />
+          <div
+            className="lg-cover-flow-layer is-drift-b"
+            style={{ backgroundImage: `url("${coverUrl}")` }}
+          />
+          <div
+            className="lg-cover-flow-layer is-drift-c"
+            style={{ backgroundImage: `url("${coverUrl}")` }}
+          />
+          <div className="lg-cover-flow-veil" />
+        </div>
       )}
       {nightDim && <div className="lg-night-veil" />}
     </div>

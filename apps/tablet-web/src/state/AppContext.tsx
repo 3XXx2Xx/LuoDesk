@@ -170,7 +170,15 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     completionNotices: [],
   }));
 
-  // Wake Lock & Fullscreen
+  // Wake Lock & Fullscreen (Keep-Awake enabled by default for always-on tablet desk mode)
+  const [keepAwakeWanted, setKeepAwakeWanted] = useState<boolean>(() => {
+    try {
+      const saved = localStorage.getItem("luodesk.keepAwake");
+      return saved === null ? true : saved === "1";
+    } catch {
+      return true;
+    }
+  });
   const [wakeLockActive, setWakeLockActive] = useState(false);
   const wakeLockRef = useRef<WakeLockSentinel | null>(null);
   const [isFullscreen, setIsFullscreen] = useState(false);
@@ -276,29 +284,80 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     return () => document.removeEventListener("fullscreenchange", onFsChange);
   }, []);
 
-  const toggleWakeLock = useCallback(async () => {
-    if (!wakeLockSupported) {
-      setToastError("当前环境不支持 Screen Wake Lock（有线 USB http://127.0.0.1:17890 下原生支持）");
+  const acquireWakeLock = useCallback(async () => {
+    if (!wakeLockSupported || wakeLockRef.current) return;
+    if (typeof document !== "undefined" && document.visibilityState !== "visible") return;
+    try {
+      const sentinel = await navigator.wakeLock.request("screen");
+      sentinel.addEventListener("release", () => {
+        wakeLockRef.current = null;
+        setWakeLockActive(false);
+      });
+      wakeLockRef.current = sentinel;
+      setWakeLockActive(true);
+    } catch {
+      // Some Android browsers require a user gesture or secure context; retry on next tap
+    }
+  }, [wakeLockSupported]);
+
+  // Auto-acquire & re-acquire Wake Lock on visibility restore or first touch/click
+  useEffect(() => {
+    if (!keepAwakeWanted) {
+      if (wakeLockRef.current) {
+        void wakeLockRef.current.release();
+        wakeLockRef.current = null;
+      }
+      setWakeLockActive(false);
       return;
     }
-    try {
+    void acquireWakeLock();
+    const onResume = () => {
+      if (document.visibilityState === "visible") {
+        void acquireWakeLock();
+      }
+    };
+    const onGesture = () => {
+      if (!wakeLockRef.current) {
+        void acquireWakeLock();
+      }
+    };
+    document.addEventListener("visibilitychange", onResume);
+    window.addEventListener("pointerdown", onGesture, { passive: true });
+    return () => {
+      document.removeEventListener("visibilitychange", onResume);
+      window.removeEventListener("pointerdown", onGesture);
+    };
+  }, [keepAwakeWanted, acquireWakeLock]);
+
+  const toggleWakeLock = useCallback(async () => {
+    if (keepAwakeWanted) {
+      setKeepAwakeWanted(false);
+      saveStorage("luodesk.keepAwake", "0");
       if (wakeLockRef.current) {
         await wakeLockRef.current.release();
         wakeLockRef.current = null;
-        setWakeLockActive(false);
-      } else {
-        const sentinel = await navigator.wakeLock.request("screen");
-        sentinel.addEventListener("release", () => {
-          wakeLockRef.current = null;
-          setWakeLockActive(false);
-        });
-        wakeLockRef.current = sentinel;
-        setWakeLockActive(true);
       }
+      setWakeLockActive(false);
+      return;
+    }
+    setKeepAwakeWanted(true);
+    saveStorage("luodesk.keepAwake", "1");
+    if (!wakeLockSupported) {
+      setToastError("当前环境不支持原生 Wake Lock（使用有线 USB http://127.0.0.1:17890 可原生不息屏）");
+      return;
+    }
+    try {
+      const sentinel = await navigator.wakeLock.request("screen");
+      sentinel.addEventListener("release", () => {
+        wakeLockRef.current = null;
+        setWakeLockActive(false);
+      });
+      wakeLockRef.current = sentinel;
+      setWakeLockActive(true);
     } catch {
       setToastError("无法开启屏幕常亮：请在有线 USB (127.0.0.1) 或 HTTPS 安全上下文下使用");
     }
-  }, [wakeLockSupported]);
+  }, [keepAwakeWanted, wakeLockSupported]);
 
   const toggleFullscreen = useCallback(async () => {
     try {

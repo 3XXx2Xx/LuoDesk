@@ -11,5 +11,6 @@ luodesk-agent.workspace = true
 async-trait.workspace = true
 tokio.workspace = true
 reqwest.workspace = true
+rusqlite.workspace = true
 serde_json.workspace = true
 uuid.workspace = true

@@ -836,6 +836,7 @@ dependencies = [
  "luodesk-core",
  "luodesk-protocol",
  "reqwest",
+ "rusqlite",
  "serde_json",
  "tokio",
  "uuid",

@@ -360,6 +360,14 @@ impl CodexAdapter {
 fn text<'a>(v: &'a Value, k: &str) -> &'a str {
     v[k].as_str().unwrap_or_default()
 }
+fn extract_project_name(path: &str) -> Option<String> {
+    path.trim_end_matches(['\\', '/'])
+        .rsplit(['\\', '/'])
+        .next()
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
 fn session(v: &Value) -> SessionSummary {
     let id = text(v, "id").to_owned();
     let cwd = v["cwd"].as_str().map(str::to_owned);
@@ -368,13 +376,11 @@ fn session(v: &Value) -> SessionSummary {
         agent_id: "codex".into(),
         title: v["name"]
             .as_str()
-            .or(v["preview"].as_str())
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| v["preview"].as_str().filter(|s| !s.trim().is_empty()))
             .unwrap_or(&id)
             .to_owned(),
-        project_name: cwd
-            .as_ref()
-            .and_then(|p| std::path::Path::new(p).file_name())
-            .map(|p| p.to_string_lossy().into_owned()),
+        project_name: cwd.as_deref().and_then(extract_project_name),
         project_path: cwd,
         work_state: AgentWorkState::Idle,
         read_only: false,
@@ -758,6 +764,90 @@ impl AgentAdapter for CodexAdapter {
             .lock()
             .expect("approval lock")
             .remove(&a.request_id);
+        Ok(())
+    }
+    async fn load_session_history(&self, id: &str) -> ApiResult<()> {
+        let Ok(rpc) = self.client() else {
+            return Ok(());
+        };
+        let existing_ids: std::collections::HashSet<String> = self
+            .state
+            .detail(id)
+            .map(|d| d.messages.into_iter().map(|m| m.id).collect())
+            .unwrap_or_default();
+        let Ok(resp) = rpc
+            .request("thread/read", json!({"threadId": id, "includeTurns": true}))
+            .await
+        else {
+            return Ok(());
+        };
+        let turns = resp["thread"]["turns"].as_array();
+        for (ti, turn) in turns.into_iter().flatten().enumerate() {
+            for (ii, item) in turn["items"].as_array().into_iter().flatten().enumerate() {
+                let kind = item["type"].as_str().unwrap_or_default();
+                let item_id = item["id"]
+                    .as_str()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("{id}:t{ti}:i{ii}"));
+                if existing_ids.contains(&item_id) {
+                    continue;
+                }
+                match kind {
+                    "userMessage" => {
+                        let content = item["content"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|c| c["text"].as_str())
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        let trimmed = content.trim();
+                        if !trimmed.is_empty() {
+                            self.state.message_delta(
+                                id,
+                                &item_id,
+                                MessageRole::User,
+                                trimmed,
+                                None,
+                                true,
+                            );
+                        }
+                    }
+                    "agentMessage" => {
+                        let content = item["text"]
+                            .as_str()
+                            .or_else(|| item["content"].as_str())
+                            .unwrap_or_default()
+                            .trim();
+                        if !content.is_empty() {
+                            self.state.message_delta(
+                                id,
+                                &item_id,
+                                MessageRole::Assistant,
+                                content,
+                                None,
+                                true,
+                            );
+                        }
+                    }
+                    "commandExecution" => {
+                        let cmd = item["command"].as_str().unwrap_or_default();
+                        let status = match item["status"].as_str().unwrap_or_default() {
+                            "failed" => ToolStatus::Failed,
+                            "declined" => ToolStatus::Denied,
+                            "inProgress" => ToolStatus::Running,
+                            _ => ToolStatus::Succeeded,
+                        };
+                        let mut rec = tool(id, &item_id, "commandExecution", cmd, status);
+                        rec.output_preview = item["aggregatedOutput"]
+                            .as_str()
+                            .map(|s| s.chars().take(600).collect());
+                        self.state.tool(rec, None);
+                    }
+                    _ => {}
+                }
+            }
+        }
         Ok(())
     }
 }

@@ -3,9 +3,12 @@ import {
   ChevronDown,
   ChevronRight,
   FileDiff,
+  Folder,
   FolderGit2,
+  FolderOpen,
   Lock,
   Plus,
+  Search,
   Send,
   ShieldAlert,
   Square,
@@ -17,7 +20,26 @@ import { useApp } from "../state/AppContext";
 import { SafeMarkdown } from "../components/SafeMarkdown";
 import { DiffViewer } from "../components/DiffViewer";
 import { LuoDeskApiError } from "../services/api";
-import type { ToolExecutionRecord } from "../protocol/types";
+import type { SessionSummary, ToolExecutionRecord } from "../protocol/types";
+
+function formatShortAge(tsMs: number): string {
+  if (!tsMs || tsMs <= 0) return "";
+  const diffSec = Math.max(0, Math.floor((Date.now() - tsMs) / 1000));
+  if (diffSec < 60) return "刚刚";
+  const mins = Math.floor(diffSec / 60);
+  if (mins < 60) return `${mins}m`;
+  const hours = Math.floor(mins / 60);
+  if (hours < 24) return `${hours}h`;
+  return `${Math.floor(hours / 24)}d`;
+}
+
+interface ProjectGroup {
+  key: string;
+  name: string;
+  projectPath?: string;
+  latestMs: number;
+  sessions: SessionSummary[];
+}
 
 const ToolCard: React.FC<{ tool: ToolExecutionRecord }> = ({ tool }) => {
   const [open, setOpen] = useState(tool.status === "running" || tool.status === "failed");
@@ -109,6 +131,51 @@ export const WorkbenchView: React.FC = () => {
   const [newTitle, setNewTitle] = useState("");
   const [newProjectPath, setNewProjectPath] = useState("");
   const [showDiffs, setShowDiffs] = useState(true);
+  const [filterQuery, setFilterQuery] = useState("");
+  const [collapsedProjects, setCollapsedProjects] = useState<Record<string, boolean>>({});
+
+  const projectGroups = useMemo<ProjectGroup[]>(() => {
+    const q = filterQuery.trim().toLowerCase();
+    const map = new Map<string, ProjectGroup>();
+    for (const s of agentSessions) {
+      if (q) {
+        const haystack = `${s.title} ${s.projectName ?? ""} ${s.projectPath ?? ""}`.toLowerCase();
+        if (!haystack.includes(q)) continue;
+      }
+      const name = s.projectName?.trim() || "其他会话";
+      const key = s.projectPath?.trim() || name;
+      let group = map.get(key);
+      if (!group) {
+        group = {
+          key,
+          name,
+          projectPath: s.projectPath,
+          latestMs: s.updatedAtMs || 0,
+          sessions: [],
+        };
+        map.set(key, group);
+      }
+      group.sessions.push(s);
+      if ((s.updatedAtMs || 0) > group.latestMs) {
+        group.latestMs = s.updatedAtMs || 0;
+      }
+    }
+    const list = Array.from(map.values());
+    for (const g of list) {
+      g.sessions.sort((a, b) => {
+        if (a.pendingApprovalCount !== b.pendingApprovalCount) {
+          return b.pendingApprovalCount - a.pendingApprovalCount;
+        }
+        return (b.updatedAtMs || 0) - (a.updatedAtMs || 0);
+      });
+    }
+    list.sort((a, b) => b.latestMs - a.latestMs);
+    return list;
+  }, [agentSessions, filterQuery]);
+
+  const toggleProject = (key: string, currentlyOpen: boolean) => {
+    setCollapsedProjects((prev) => ({ ...prev, [key]: currentlyOpen }));
+  };
 
   useEffect(() => {
     if (activeSession && !sessionDetails[activeSession.id]) {
@@ -224,7 +291,7 @@ export const WorkbenchView: React.FC = () => {
         )}
 
         <div className="wb-sessions-head">
-          <span>会话列表 ({agentSessions.length})</span>
+          <span>项目 ({projectGroups.length}) · {agentSessions.length} 会话</span>
           <GlassButton
             size="sm"
             variant="primary"
@@ -241,38 +308,77 @@ export const WorkbenchView: React.FC = () => {
           </GlassButton>
         </div>
 
+        <div className="wb-filter-box">
+          <Search size={13} />
+          <input
+            type="text"
+            value={filterQuery}
+            onChange={(e) => setFilterQuery(e.target.value)}
+            placeholder="筛选项目或对话标题…"
+            aria-label="筛选项目或对话标题"
+          />
+        </div>
+
         <div className="wb-sessions-scroll">
-          {agentSessions.length === 0 ? (
-            <div className="wb-empty-note">当前 Agent 暂无会话记录。</div>
+          {projectGroups.length === 0 ? (
+            <div className="wb-empty-note">当前 Agent 暂无匹配的项目或会话记录。</div>
           ) : (
-            agentSessions.map((session) => {
-              const selected = activeSession?.id === session.id;
+            projectGroups.map((group, groupIndex) => {
+              const containsActive = group.sessions.some((s) => s.id === activeSession?.id);
+              const defaultOpen = groupIndex < 4 || containsActive || Boolean(filterQuery.trim());
+              const isCollapsed = collapsedProjects[group.key] ?? !defaultOpen;
+              const isOpen = !isCollapsed;
               return (
-                <button
-                  key={session.id}
-                  type="button"
-                  className={`wb-session-item ${selected ? "is-selected" : ""}`}
-                  onClick={() => openSessionInWorkbench(session.agentId, session.id)}
-                >
-                  <div className="wb-session-top">
-                    <span className={`agent-status-dot is-${session.workState}`} />
-                    <strong className="wb-session-title">{session.title}</strong>
-                    {session.protectedSelf && (
-                      <Lock size={13} className="wb-lock-icon" aria-label="防递归保护" />
-                    )}
-                  </div>
-                  <div className="wb-session-meta">
-                    {session.projectName && (
-                      <span className="wb-project-tag">{session.projectName}</span>
-                    )}
-                    {session.pendingApprovalCount > 0 && (
-                      <GlassPill tone="warning">{session.pendingApprovalCount} 待审批</GlassPill>
-                    )}
-                  </div>
-                  {session.lastMessagePreview && (
-                    <p className="wb-session-preview">{session.lastMessagePreview}</p>
+                <div key={group.key} className="wb-project-group">
+                  <button
+                    type="button"
+                    className="wb-project-head"
+                    onClick={() => toggleProject(group.key, isOpen)}
+                    aria-expanded={isOpen}
+                    title={group.projectPath || group.name}
+                  >
+                    <span className="wb-project-head-left">
+                      {isOpen ? <FolderOpen size={14} /> : <Folder size={14} />}
+                      <span className="wb-project-name">{group.name}</span>
+                    </span>
+                    <span className="wb-project-count">{group.sessions.length}</span>
+                  </button>
+
+                  {isOpen && (
+                    <div className="wb-project-sessions">
+                      {group.sessions.map((session) => {
+                        const selected = activeSession?.id === session.id;
+                        const isWorking = session.workState === "working";
+                        return (
+                          <button
+                            key={session.id}
+                            type="button"
+                            className={`wb-session-row ${selected ? "is-selected" : ""}`}
+                            onClick={() => openSessionInWorkbench(session.agentId, session.id)}
+                          >
+                            <span className="wb-session-row-title">{session.title}</span>
+                            <span className="wb-session-row-right">
+                              {session.protectedSelf && (
+                                <Lock size={11} className="wb-lock-icon" aria-label="防递归保护" />
+                              )}
+                              {session.pendingApprovalCount > 0 ? (
+                                <span className="wb-mini-badge">
+                                  {session.pendingApprovalCount}
+                                </span>
+                              ) : isWorking ? (
+                                <span className="wb-live-dot" aria-label="运行中" />
+                              ) : (
+                                <span className="wb-session-age">
+                                  {formatShortAge(session.updatedAtMs)}
+                                </span>
+                              )}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
                   )}
-                </button>
+                </div>
               );
             })
           )}

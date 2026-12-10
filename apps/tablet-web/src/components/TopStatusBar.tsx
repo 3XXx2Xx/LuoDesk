@@ -141,14 +141,16 @@ export const TopStatusBar: React.FC = () => {
         )}
 
         <GlassButton
-          size="icon"
+          size="sm"
           variant={wakeLockActive ? "primary" : "ghost"}
           active={wakeLockActive}
           onClick={() => void toggleWakeLock()}
-          title={wakeLockActive ? "屏幕常亮已开启 (Wake Lock)" : "开启屏幕常亮 (Wake Lock)"}
+          title={wakeLockActive ? "不息屏已激活 (Screen Wake Lock)" : "点击开启屏幕常亮 (Wake Lock)"}
           aria-label="屏幕常亮开关"
+          className="top-wakelock-btn"
         >
-          <Sun size={16} />
+          <Sun size={14} />
+          <span>{wakeLockActive ? "常亮中" : "常亮"}</span>
         </GlassButton>
 
         <GlassButton

@@ -24,6 +24,7 @@ interface ThemeContextValue {
   qualitySpec: QualitySpec;
   palette: DynamicPalette;
   albumPalette: DynamicPalette | null;
+  coverUrl?: string;
   syncAlbumCover: (coverUrl?: string) => void;
   nightDim: boolean;
   setNightDim: (dim: boolean) => void;
@@ -38,7 +39,7 @@ function loadStoredTheme(): ThemeId {
   } catch {
     // ignore storage errors
   }
-  return "sky-cyan";
+  return "album-adaptive";
 }
 
 function loadStoredQuality(): VisualQuality {
@@ -109,11 +110,12 @@ export const ThemeProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       qualitySpec,
       palette,
       albumPalette,
+      coverUrl,
       syncAlbumCover: setCoverUrl,
       nightDim,
       setNightDim,
     };
-  }, [themeId, quality, albumPalette, nightDim]);
+  }, [themeId, quality, albumPalette, coverUrl, nightDim]);
 
   return <ThemeContext.Provider value={value}>{children}</ThemeContext.Provider>;
 };

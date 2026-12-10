@@ -368,11 +368,60 @@ pub fn music_event(previous: &MusicState, current: &MusicState) -> Option<Domain
         None
     }
 }
+#[derive(Default)]
+struct PlaybackClock {
+    track_key: Option<String>,
+    last_raw_smtc_pos_ms: i64,
+    estimated_pos_ms: i64,
+    last_tick_ms: i64,
+}
+
+impl PlaybackClock {
+    fn sync(
+        &mut self,
+        track_key: Option<&str>,
+        raw_pos_ms: i64,
+        duration_ms: i64,
+        state: PlaybackState,
+        now_ms: i64,
+    ) -> i64 {
+        let same_track = self.track_key.as_deref() == track_key && track_key.is_some();
+        if !same_track {
+            self.track_key = track_key.map(str::to_owned);
+            self.last_raw_smtc_pos_ms = raw_pos_ms.max(0);
+            self.estimated_pos_ms = raw_pos_ms.max(0);
+            self.last_tick_ms = now_ms;
+            return self.estimated_pos_ms;
+        }
+        if raw_pos_ms > 0 && raw_pos_ms != self.last_raw_smtc_pos_ms {
+            self.last_raw_smtc_pos_ms = raw_pos_ms;
+            self.estimated_pos_ms = raw_pos_ms;
+            self.last_tick_ms = now_ms;
+            return self.estimated_pos_ms;
+        }
+        if state == PlaybackState::Playing {
+            let delta = (now_ms - self.last_tick_ms).clamp(0, 10_000);
+            self.estimated_pos_ms = self.estimated_pos_ms.saturating_add(delta);
+            if duration_ms > 0 && self.estimated_pos_ms > duration_ms {
+                self.estimated_pos_ms = duration_ms;
+            }
+        }
+        self.last_tick_ms = now_ms;
+        self.estimated_pos_ms
+    }
+
+    fn seek(&mut self, pos_ms: i64, now_ms: i64) {
+        self.estimated_pos_ms = pos_ms.max(0);
+        self.last_tick_ms = now_ms;
+    }
+}
+
 #[derive(Clone)]
 pub struct MusicService {
     state: StateStore,
     lyrics: LyricsService,
     controller: std::sync::Arc<dyn MediaController>,
+    clock: std::sync::Arc<std::sync::Mutex<PlaybackClock>>,
 }
 pub trait MediaController: Send + Sync {
     fn control(&self, payload: MusicControlPayload) -> ApiResult<()>;
@@ -404,14 +453,39 @@ impl MusicService {
             state,
             lyrics: LyricsService::new(storage),
             controller,
+            clock: std::sync::Arc::default(),
         }
     }
     pub async fn control(&self, p: MusicControlPayload) -> ApiResult<()> {
-        if p.action == MusicAction::Seek && p.position_ms.is_none() {
-            return Err(ApiError::new(
-                ErrorCode::InvalidArgument,
-                "seek requires positionMs",
-            ));
+        if p.action == MusicAction::Seek {
+            let Some(pos) = p.position_ms else {
+                return Err(ApiError::new(
+                    ErrorCode::InvalidArgument,
+                    "seek requires positionMs",
+                ));
+            };
+            let ts = now();
+            self.clock
+                .lock()
+                .expect("music clock lock")
+                .seek(pos as i64, ts);
+            let mut cur = self.state.snapshot().music;
+            cur.position_ms = pos as i64;
+            cur.server_timestamp_ms = ts;
+            let event = cur
+                .track_key
+                .as_ref()
+                .map(|track| DomainEvent::MusicProgressUpdated {
+                    track_key: track.clone(),
+                    position_ms: cur.position_ms,
+                    duration_ms: cur.duration_ms,
+                    playback_rate: cur.playback_rate,
+                    server_timestamp_ms: ts,
+                });
+            self.state.set_music(cur, event);
+            let controller = self.controller.clone();
+            let _ = tokio::task::spawn_blocking(move || controller.control(p)).await;
+            return Ok(());
         }
         let controller = self.controller.clone();
         tokio::task::spawn_blocking(move || controller.control(p))
@@ -473,6 +547,15 @@ impl MusicService {
                     current.duration_ms = previous.duration_ms;
                 }
             }
+            let ts = current.server_timestamp_ms;
+            let tracked_pos = self.clock.lock().expect("music clock lock").sync(
+                current.track_key.as_deref(),
+                current.position_ms,
+                current.duration_ms,
+                current.playback_state,
+                ts,
+            );
+            current.position_ms = tracked_pos;
             let event = music_event(&previous, &current);
             self.state.set_music(current.clone(), event);
             previous = current;

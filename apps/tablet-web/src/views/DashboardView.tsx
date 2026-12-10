@@ -6,9 +6,12 @@ import {
   Bot,
   Cable,
   Disc3,
+  Folder,
   HardDrive,
+  Lock,
   Pause,
   Play,
+  ShieldAlert,
   ShieldCheck,
   SkipBack,
   SkipForward,
@@ -19,7 +22,81 @@ import { GlassButton, GlassPill, GlassSurface } from "../design-system";
 import { useApp } from "../state/AppContext";
 import { useInterpolatedPosition } from "../hooks/useInterpolatedPosition";
 import { findActiveLyricIndex, formatDurationMs } from "../services/lyricAdapter";
-import type { AgentWorkState } from "../protocol/types";
+import type { AgentWorkState, ApprovalRequestItem, SessionSummary } from "../protocol/types";
+
+function formatRelativeAge(tsMs: number): string {
+  if (!tsMs || tsMs <= 0) return "";
+  const diffSec = Math.max(0, Math.floor((Date.now() - tsMs) / 1000));
+  if (diffSec < 60) return "刚刚";
+  const mins = Math.floor(diffSec / 60);
+  if (mins < 60) return `${mins}m`;
+  const hours = Math.floor(mins / 60);
+  if (hours < 24) return `${hours}h`;
+  const days = Math.floor(hours / 24);
+  return `${days}d`;
+}
+
+/**
+ * Selects up to 2 prioritized sessions for an agent card:
+ * 1) Any session with a pending approval is automatically pinned to the top (displacing least-recent normal sessions).
+ * 2) Currently working sessions next.
+ * 3) Most recently updated sessions last.
+ */
+function pickTopTwoTasks(
+  agentId: string,
+  sessions: SessionSummary[],
+  pendingApprovals: ApprovalRequestItem[],
+): Array<{ session: SessionSummary; pendingApproval?: ApprovalRequestItem }> {
+  const activeApprovalsBySession = new Map<string, ApprovalRequestItem>();
+  for (const app of pendingApprovals) {
+    if (app.agentId === agentId && app.status === "pending") {
+      if (!activeApprovalsBySession.has(app.sessionId)) {
+        activeApprovalsBySession.set(app.sessionId, app);
+      }
+    }
+  }
+
+  const candidates = sessions
+    .filter((s) => s.agentId === agentId)
+    .map((session) => ({
+      session,
+      pendingApproval: activeApprovalsBySession.get(session.id),
+    }));
+
+  // If an approval targets a session not yet in the list, synthesize a virtual entry so it's always pinned
+  for (const [sid, approval] of activeApprovalsBySession.entries()) {
+    if (!candidates.some((c) => c.session.id === sid)) {
+      candidates.unshift({
+        session: {
+          id: sid,
+          agentId,
+          title: approval.title || "待审批任务",
+          workState: "waiting_approval",
+          readOnly: false,
+          protectedSelf: false,
+          pendingApprovalCount: 1,
+          createdAtMs: approval.createdAtMs,
+          updatedAtMs: approval.createdAtMs,
+        },
+        pendingApproval: approval,
+      });
+    }
+  }
+
+  candidates.sort((a, b) => {
+    const aHasApp = Boolean(a.pendingApproval) || a.session.pendingApprovalCount > 0 ? 1 : 0;
+    const bHasApp = Boolean(b.pendingApproval) || b.session.pendingApprovalCount > 0 ? 1 : 0;
+    if (aHasApp !== bHasApp) return bHasApp - aHasApp;
+
+    const aWorking = a.session.workState === "working" ? 1 : 0;
+    const bWorking = b.session.workState === "working" ? 1 : 0;
+    if (aWorking !== bWorking) return bWorking - aWorking;
+
+    return (b.session.updatedAtMs || 0) - (a.session.updatedAtMs || 0);
+  });
+
+  return candidates.slice(0, 2);
+}
 
 function workStateBadge(state: AgentWorkState): {
   label: string;
@@ -201,11 +278,22 @@ export const DashboardView: React.FC = () => {
           <div className="dash-progress-row">
             <span className="dash-time-code">{formatDurationMs(posMs)}</span>
             <div
-              className="dash-progress-track"
-              role="progressbar"
+              className="dash-progress-track is-interactive"
+              role="slider"
+              tabIndex={0}
+              aria-label="拖动或点击校准播放进度"
               aria-valuenow={Math.round(progressPct)}
               aria-valuemin={0}
               aria-valuemax={100}
+              onClick={(e) => {
+                if (music.durationMs <= 0) return;
+                const rect = e.currentTarget.getBoundingClientRect();
+                const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+                void controlMusic({
+                  action: "seek",
+                  positionMs: Math.round(ratio * music.durationMs),
+                });
+              }}
             >
               <div className="dash-progress-fill" style={{ width: `${progressPct}%` }} />
             </div>
@@ -257,7 +345,7 @@ export const DashboardView: React.FC = () => {
           )}
         </div>
 
-        <div className="dash-agents-list">
+        <div className="dash-agents-list is-split-two">
           {snapshot.agents.length === 0 ? (
             <GlassSurface elevation="base" rounded="xl" className="dash-agent-empty">
               <p>当前主机暂未注册活跃 Agent。请在桌面端启动 Codex 或 Antigravity 适配器。</p>
@@ -266,17 +354,22 @@ export const DashboardView: React.FC = () => {
             snapshot.agents.map((agent) => {
               const badge = workStateBadge(agent.workState);
               const agentSessions = snapshot.sessions.filter((s) => s.agentId === agent.id);
-              const latestSession = agentSessions[0];
+              const topTasks = pickTopTwoTasks(
+                agent.id,
+                snapshot.sessions,
+                snapshot.pendingApprovals,
+              );
               const totalSessions = Math.max(agentSessions.length, agent.activeSessionCount);
+              const hasApproval =
+                agent.pendingApprovalCount > 0 ||
+                topTasks.some((t) => Boolean(t.pendingApproval));
               return (
                 <GlassSurface
                   key={agent.id}
                   elevation="elevated"
-                  interactive
                   rounded="xl"
-                  tone={agent.pendingApprovalCount > 0 ? "warning" : "default"}
-                  className="dash-agent-card"
-                  onClick={() => openSessionInWorkbench(agent.id, latestSession?.id)}
+                  tone={hasApproval ? "warning" : "default"}
+                  className="dash-agent-card is-split-half"
                 >
                   <div className="dash-agent-card-head">
                     <div className="dash-agent-identity">
@@ -284,41 +377,75 @@ export const DashboardView: React.FC = () => {
                       <div>
                         <h3>{agent.displayName}</h3>
                         <span className="dash-agent-ver">
-                          {agent.kind} {agent.version ? `· ${agent.version}` : ""}
+                          {totalSessions} 会话 ·{" "}
+                          {agent.capabilities.sendMessage ? "双向控制" : "只读观测"}
+                          {agent.capabilities.approvals ? " · 支持审批" : ""}
                         </span>
                       </div>
                     </div>
                     <div className="dash-agent-badges">
                       <GlassPill tone={badge.tone}>{badge.label}</GlassPill>
                       {agent.pendingApprovalCount > 0 && (
-                        <GlassPill tone="danger">{agent.pendingApprovalCount} 审批</GlassPill>
+                        <GlassPill tone="danger" pulse>
+                          {agent.pendingApprovalCount} 审批
+                        </GlassPill>
                       )}
+                      <button
+                        type="button"
+                        className="dash-agent-enter-btn"
+                        onClick={() => openSessionInWorkbench(agent.id, topTasks[0]?.session.id)}
+                      >
+                        工作台 <ArrowUpRight size={13} />
+                      </button>
                     </div>
                   </div>
 
-                  <p className="dash-agent-summary">
-                    {latestSession?.lastMessagePreview ||
-                      latestSession?.title ||
-                      agent.capabilities.notes ||
-                      "空闲待命，点击进入工作台"}
-                  </p>
-
-                  <div className="dash-agent-foot">
-                    <div className="dash-cap-tags">
-                      <span>
-                        {totalSessions} 会话
-                        {agent.activeSessionCount > 0 ? ` (${agent.activeSessionCount} 活跃)` : ""}
-                      </span>
-                      {agent.capabilities.sendMessage ? (
-                        <span>双向控制</span>
-                      ) : (
-                        <span>只读观测</span>
-                      )}
-                      {agent.capabilities.approvals && <span>支持审批</span>}
-                    </div>
-                    <span className="dash-agent-enter">
-                      进入工作台 <ArrowUpRight size={14} />
-                    </span>
+                  <div className="dash-agent-tasks">
+                    {topTasks.length === 0 ? (
+                      <div className="dash-task-empty">暂无最近运行任务，点击右上角进入工作台</div>
+                    ) : (
+                      topTasks.map(({ session, pendingApproval }) => {
+                        const isPinnedApproval =
+                          Boolean(pendingApproval) || session.pendingApprovalCount > 0;
+                        return (
+                          <button
+                            key={session.id}
+                            type="button"
+                            className={`dash-task-row ${isPinnedApproval ? "is-approval-pinned" : ""}`}
+                            onClick={() => openSessionInWorkbench(agent.id, session.id)}
+                          >
+                            <div className="dash-task-main">
+                              {isPinnedApproval ? (
+                                <ShieldAlert size={14} className="dash-task-approval-icon" />
+                              ) : (
+                                <span className={`agent-status-dot is-${session.workState}`} />
+                              )}
+                              {session.projectName && (
+                                <span className="dash-task-project">
+                                  <Folder size={11} />
+                                  {session.projectName}
+                                </span>
+                              )}
+                              <span className="dash-task-title">{session.title}</span>
+                              {session.protectedSelf && (
+                                <Lock size={11} className="wb-lock-icon" aria-label="受保护只读" />
+                              )}
+                            </div>
+                            <div className="dash-task-right">
+                              {isPinnedApproval ? (
+                                <GlassPill tone="warning" pulse>
+                                  待审批 · 置顶
+                                </GlassPill>
+                              ) : (
+                                <span className="dash-task-age">
+                                  {formatRelativeAge(session.updatedAtMs)}
+                                </span>
+                              )}
+                            </div>
+                          </button>
+                        );
+                      })
+                    )}
                   </div>
                 </GlassSurface>
               );

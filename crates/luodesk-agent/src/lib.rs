@@ -18,6 +18,9 @@ pub trait AgentAdapter: Send + Sync {
         approval: &ApprovalRequestItem,
         payload: &ResolveApprovalPayload,
     ) -> ApiResult<()>;
+    async fn load_session_history(&self, _session: &str) -> ApiResult<()> {
+        Ok(())
+    }
 }
 #[derive(Clone)]
 pub struct AgentRegistry {
@@ -118,5 +121,13 @@ impl AgentRegistry {
         self.guard_session(&p.agent_id, &p.session_id)?;
         let adapter = self.capability(&p.agent_id, |c| c.approvals)?;
         adapter.resolve_approval(a, p).await
+    }
+    pub async fn load_session_history(&self, id: &str) {
+        let Ok(detail) = self.state.detail(id) else {
+            return;
+        };
+        if let Ok(adapter) = self.get(&detail.session.agent_id) {
+            let _ = adapter.load_session_history(id).await;
+        }
     }
 }
