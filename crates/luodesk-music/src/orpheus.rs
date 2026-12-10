@@ -1,0 +1,527 @@
+//! Native CloudMusic webcmd transport, with an owned, bounded window guard.
+
+fn base64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let a = chunk[0] as usize;
+        let b = chunk.get(1).copied().unwrap_or(0) as usize;
+        let c = chunk.get(2).copied().unwrap_or(0) as usize;
+        out.push(ALPHABET[a >> 2] as char);
+        out.push(ALPHABET[((a & 3) << 4) | (b >> 4)] as char);
+        out.push(if chunk.len() > 1 {
+            ALPHABET[((b & 15) << 2) | (c >> 6)] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            ALPHABET[c & 63] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+pub fn build_seek_uri(position_ms: u64) -> String {
+    let json = format!(
+        "{{\"cmd\":\"seek\",\"value\":{}.{:03}}}",
+        position_ms / 1000,
+        position_ms % 1000
+    );
+    format!("orpheus://{}", base64(json.as_bytes()))
+}
+
+#[cfg(windows)]
+pub use native::seek;
+
+#[cfg(windows)]
+mod native {
+    use super::build_seek_uri;
+    use crate::error;
+    use luodesk_protocol::ApiResult;
+    use std::{
+        os::windows::{ffi::OsStringExt, process::CommandExt},
+        path::PathBuf,
+        sync::{
+            Mutex,
+            atomic::{AtomicU64, Ordering},
+        },
+        time::{Duration, Instant},
+    };
+    use windows::{
+        Win32::{
+            Foundation::{BOOL, COLORREF, CloseHandle, HANDLE, HWND, LPARAM, RECT},
+            System::{
+                Diagnostics::ToolHelp::{
+                    CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+                    TH32CS_SNAPPROCESS,
+                },
+                SystemInformation::GetTickCount,
+                Threading::{
+                    OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+                    QueryFullProcessImageNameW,
+                },
+            },
+            UI::{
+                Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO},
+                Shell::ShellExecuteW,
+                WindowsAndMessaging::*,
+            },
+        },
+        core::{PCWSTR, PWSTR, w},
+    };
+
+    static GUARD_GEN: AtomicU64 = AtomicU64::new(0);
+    static GUARD: Mutex<Option<Guard>> = Mutex::new(None);
+
+    struct Handle(HANDLE);
+    impl Drop for Handle {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+    #[derive(Clone)]
+    struct Window {
+        hwnd: usize,
+        pid: u32,
+        class: String,
+        visible: bool,
+        area: i64,
+    }
+    impl Window {
+        fn handle(&self) -> HWND {
+            HWND(self.hwnd as *mut _)
+        }
+        fn rank(&self) -> (u8, bool, i64) {
+            (
+                if self.class == "OrpheusBrowserHost" {
+                    2
+                } else {
+                    1
+                },
+                self.visible,
+                self.area,
+            )
+        }
+    }
+    unsafe extern "system" fn collect_window(hwnd: HWND, param: LPARAM) -> BOOL {
+        let windows = unsafe { &mut *(param.0 as *mut Vec<Window>) };
+        let mut class = [0; 256];
+        let mut pid = 0;
+        let mut rect = RECT::default();
+        unsafe {
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            let len = GetClassNameW(hwnd, &mut class);
+            let _ = GetWindowRect(hwnd, &mut rect);
+            windows.push(Window {
+                hwnd: hwnd.0 as usize,
+                pid,
+                class: String::from_utf16_lossy(&class[..len.max(0) as usize]),
+                visible: IsWindowVisible(hwnd).as_bool(),
+                area: (rect.right as i64 - rect.left as i64).max(0)
+                    * (rect.bottom as i64 - rect.top as i64).max(0),
+            });
+        }
+        BOOL(1)
+    }
+
+    struct Located {
+        pid: u32,
+        main: Option<Window>,
+        shadows: Vec<Window>,
+        exe: Option<PathBuf>,
+    }
+
+    fn locate() -> ApiResult<Located> {
+        let snapshot =
+            Handle(unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }.map_err(error)?);
+        let mut entry = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        let mut processes = Vec::new();
+        let mut next = unsafe { Process32FirstW(snapshot.0, &mut entry) };
+        while next.is_ok() {
+            let len = entry
+                .szExeFile
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(entry.szExeFile.len());
+            if String::from_utf16_lossy(&entry.szExeFile[..len])
+                .eq_ignore_ascii_case("cloudmusic.exe")
+            {
+                processes.push((entry.th32ProcessID, entry.th32ParentProcessID));
+            }
+            next = unsafe { Process32NextW(snapshot.0, &mut entry) };
+        }
+        if processes.is_empty() {
+            return Err(error("CloudMusic is not running; seek was not sent"));
+        }
+        let root_pid = processes
+            .iter()
+            .find(|&&(_, parent)| !processes.iter().any(|&(p, _)| p == parent))
+            .map(|&(pid, _)| pid)
+            .unwrap_or(processes[0].0);
+        let mut windows = Vec::<Window>::new();
+        let _ = unsafe {
+            EnumWindows(
+                Some(collect_window),
+                LPARAM(&mut windows as *mut _ as isize),
+            )
+        };
+        let main = windows
+            .iter()
+            .filter(|w| {
+                processes.iter().any(|&(pid, _)| pid == w.pid)
+                    && w.class != "OrpheusShadow"
+                    && (w.class.starts_with("Orpheus") || w.class.starts_with("Chrome_WidgetWin"))
+            })
+            .max_by_key(|w| {
+                (
+                    w.rank(),
+                    processes.iter().any(|&(pid, parent)| {
+                        pid == w.pid && !processes.iter().any(|&(p, _)| p == parent)
+                    }),
+                )
+            })
+            .cloned();
+        let main_pid = main.as_ref().map_or(root_pid, |w| w.pid);
+        let shadows = windows
+            .into_iter()
+            .filter(|w| w.pid == main_pid && w.class == "OrpheusShadow")
+            .collect();
+        let exe = (|| {
+            let process = Handle(
+                unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, main_pid) }.ok()?,
+            );
+            let mut path = vec![0; 32768];
+            let mut len = path.len() as u32;
+            unsafe {
+                QueryFullProcessImageNameW(
+                    process.0,
+                    PROCESS_NAME_WIN32,
+                    PWSTR(path.as_mut_ptr()),
+                    &mut len,
+                )
+            }
+            .ok()?;
+            Some(PathBuf::from(std::ffi::OsString::from_wide(
+                &path[..len as usize],
+            )))
+        })()
+        .or_else(|| {
+            let fallback = PathBuf::from(r"C:\Program Files\NetEase\CloudMusic\cloudmusic.exe");
+            fallback.is_file().then_some(fallback)
+        });
+        Ok(Located {
+            pid: main_pid,
+            main,
+            shadows,
+            exe,
+        })
+    }
+
+    struct Layer {
+        hwnd: usize,
+        exstyle: i32,
+    }
+    impl Layer {
+        fn restore(&self) {
+            let hwnd = HWND(self.hwnd as *mut _);
+            unsafe {
+                if IsWindow(hwnd).as_bool() {
+                    let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
+                    SetWindowLongW(hwnd, GWL_EXSTYLE, self.exstyle);
+                }
+            }
+        }
+    }
+    struct Guard {
+        generation: u64,
+        main: usize,
+        layers: Vec<Layer>,
+        was_hidden: bool,
+        was_iconic: bool,
+        was_front: bool,
+        fg_before: usize,
+    }
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            for layer in &self.layers {
+                layer.restore();
+            }
+        }
+    }
+    // Ownership changes and restoration share the same lock. An old thread can
+    // never restore a new owner's transparency, including on thread-spawn failure.
+    fn finish(generation: u64) {
+        let mut slot = GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.as_ref().is_some_and(|g| g.generation == generation) {
+            *slot = None;
+        }
+    }
+    struct Lease(u64);
+    impl Drop for Lease {
+        fn drop(&mut self) {
+            finish(self.0);
+        }
+    }
+
+    fn begin_guard(main: &Window, shadows: &[Window]) -> ApiResult<Option<u64>> {
+        let mut slot = GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        let hwnd = main.handle();
+        let hidden = unsafe { !IsWindowVisible(hwnd).as_bool() };
+        let iconic = unsafe { IsIconic(hwnd).as_bool() };
+        let inherited = slot.as_ref().is_some_and(|g| g.main == main.hwnd);
+        if !hidden && !iconic && !inherited {
+            return Ok(None);
+        }
+        let generation = GUARD_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+        if inherited {
+            // Preserve the *original* styles and visibility across rapid seeks.
+            slot.as_mut().expect("guard owner").generation = generation;
+        } else {
+            *slot = None;
+            let foreground = unsafe { GetForegroundWindow() };
+            let mut guard = Guard {
+                generation,
+                main: main.hwnd,
+                layers: Vec::new(),
+                was_hidden: hidden,
+                was_iconic: iconic,
+                was_front: foreground == hwnd,
+                fg_before: foreground.0 as usize,
+            };
+            for window in std::iter::once(main).chain(shadows) {
+                unsafe {
+                    let exstyle = GetWindowLongW(window.handle(), GWL_EXSTYLE);
+                    guard.layers.push(Layer {
+                        hwnd: window.hwnd,
+                        exstyle,
+                    });
+                    SetWindowLongW(
+                        window.handle(),
+                        GWL_EXSTYLE,
+                        exstyle | WS_EX_LAYERED.0 as i32,
+                    );
+                    SetLayeredWindowAttributes(window.handle(), COLORREF(0), 0, LWA_ALPHA)
+                        .map_err(error)?;
+                }
+            }
+            *slot = Some(guard);
+        }
+        drop(slot);
+        if let Err(e) = std::thread::Builder::new()
+            .name("orpheus-seek-guard".into())
+            .spawn(move || {
+                let _lease = Lease(generation);
+                let start = Instant::now();
+                let mut quiet = start;
+                let mut saw_popup = false;
+                loop {
+                    {
+                        let slot = GUARD.lock().unwrap_or_else(|e| e.into_inner());
+                        let Some(g) = slot.as_ref().filter(|g| {
+                            g.generation == generation
+                                && GUARD_GEN.load(Ordering::SeqCst) == generation
+                        }) else {
+                            break;
+                        };
+                        let hwnd = HWND(g.main as *mut _);
+                        unsafe {
+                            if !IsWindow(hwnd).as_bool() {
+                                break;
+                            }
+                            let visible = IsWindowVisible(hwnd).as_bool();
+                            let iconic = IsIconic(hwnd).as_bool();
+                            if (g.was_hidden && visible) || (g.was_iconic && visible && !iconic) {
+                                let mut input = LASTINPUTINFO {
+                                    cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
+                                    ..Default::default()
+                                };
+                                if GetLastInputInfo(&mut input).as_bool()
+                                    && GetTickCount().wrapping_sub(input.dwTime) <= 350
+                                {
+                                    break;
+                                }
+                                let _ = ShowWindow(
+                                    hwnd,
+                                    if g.was_hidden {
+                                        SW_HIDE
+                                    } else {
+                                        SW_SHOWMINNOACTIVE
+                                    },
+                                );
+                                // The shadow can be independently shown by CloudMusic.
+                                for layer in g.layers.iter().filter(|w| w.hwnd != g.main) {
+                                    let _ = ShowWindow(HWND(layer.hwnd as *mut _), SW_HIDE);
+                                }
+                                if !g.was_front && g.fg_before != 0 {
+                                    let _ = SetForegroundWindow(HWND(g.fg_before as *mut _));
+                                }
+                                saw_popup = true;
+                                quiet = Instant::now();
+                            }
+                        }
+                        if start.elapsed() >= Duration::from_millis(8000)
+                            || (saw_popup && quiet.elapsed() >= Duration::from_millis(1500))
+                            || (!saw_popup && start.elapsed() >= Duration::from_millis(3200))
+                        {
+                            break;
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            })
+        {
+            finish(generation);
+            return Err(error(e));
+        }
+        Ok(Some(generation))
+    }
+
+    fn spawn_tray_guard(pid: u32) {
+        let fg_before = unsafe { GetForegroundWindow() }.0 as usize;
+        let generation = GUARD_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+        let _ = std::thread::Builder::new()
+            .name("orpheus-tray-guard".into())
+            .spawn(move || {
+                let start = Instant::now();
+                let mut quiet = start;
+                let mut saw_popup = false;
+                while GUARD_GEN.load(Ordering::SeqCst) == generation {
+                    let mut windows = Vec::<Window>::new();
+                    let _ = unsafe {
+                        EnumWindows(
+                            Some(collect_window),
+                            LPARAM(&mut windows as *mut _ as isize),
+                        )
+                    };
+                    let visible_cm: Vec<_> = windows
+                        .into_iter()
+                        .filter(|w| {
+                            w.pid == pid
+                                && w.visible
+                                && (w.class.starts_with("Orpheus")
+                                    || w.class.starts_with("Chrome_WidgetWin"))
+                        })
+                        .collect();
+                    if !visible_cm.is_empty() {
+                        let mut input = LASTINPUTINFO {
+                            cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
+                            ..Default::default()
+                        };
+                        let user_active = unsafe {
+                            GetLastInputInfo(&mut input).as_bool()
+                                && GetTickCount().wrapping_sub(input.dwTime) <= 350
+                        };
+                        if user_active {
+                            break;
+                        }
+                        for w in visible_cm {
+                            unsafe {
+                                let _ = ShowWindow(w.handle(), SW_HIDE);
+                            }
+                        }
+                        if fg_before != 0 {
+                            unsafe {
+                                let _ = SetForegroundWindow(HWND(fg_before as *mut _));
+                            }
+                        }
+                        saw_popup = true;
+                        quiet = Instant::now();
+                    }
+                    if start.elapsed() >= Duration::from_millis(8000)
+                        || (saw_popup && quiet.elapsed() >= Duration::from_millis(1500))
+                        || (!saw_popup && start.elapsed() >= Duration::from_millis(3200))
+                    {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+            });
+    }
+
+    pub fn seek(position_ms: u64) -> ApiResult<()> {
+        let located = locate()?;
+        let generation = if let Some(main) = &located.main {
+            begin_guard(main, &located.shadows)?
+        } else {
+            spawn_tray_guard(located.pid);
+            None
+        };
+        let uri = build_seek_uri(position_ms);
+        let result = if let Some(exe) = located.exe {
+            std::process::Command::new(exe)
+                .arg(format!("--webcmd={uri}"))
+                .creation_flags(0x0800_0000)
+                .spawn()
+                .map(|_| ())
+                .map_err(error)
+        } else {
+            let uri: Vec<u16> = uri.encode_utf16().chain(Some(0)).collect();
+            let result = unsafe {
+                ShellExecuteW(None, w!("open"), PCWSTR(uri.as_ptr()), None, None, SW_HIDE)
+            };
+            if result.0 as isize <= 32 {
+                Err(error(format!(
+                    "Orpheus ShellExecuteW failed: {}",
+                    result.0 as isize
+                )))
+            } else {
+                Ok(())
+            }
+        };
+        if result.is_err()
+            && let Some(generation) = generation
+        {
+            finish(generation);
+        }
+        result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn unbase64(s: &str) -> Vec<u8> {
+        let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut acc = 0u32;
+        let mut bits = 0;
+        let mut result = Vec::new();
+        for b in s.bytes().take_while(|&b| b != b'=') {
+            acc = (acc << 6) | alphabet.iter().position(|&x| x == b).unwrap() as u32;
+            bits += 6;
+            if bits >= 8 {
+                bits -= 8;
+                result.push((acc >> bits) as u8);
+            }
+        }
+        result
+    }
+    #[test]
+    fn seek_uri_contains_exact_json_and_standard_base64() {
+        assert_eq!(base64(b""), "");
+        assert_eq!(base64(b"f"), "Zg==");
+        assert_eq!(base64(b"fo"), "Zm8=");
+        assert_eq!(base64(b"foo"), "Zm9v");
+        for ms in [0, 1, 999, 1000, 42500, 123456789] {
+            let uri = build_seek_uri(ms);
+            let bytes = unbase64(uri.strip_prefix("orpheus://").unwrap());
+            assert_eq!(
+                String::from_utf8(bytes.clone()).unwrap(),
+                format!(
+                    "{{\"cmd\":\"seek\",\"value\":{}.{:03}}}",
+                    ms / 1000,
+                    ms % 1000
+                )
+            );
+            let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(json["cmd"], "seek");
+            assert_eq!(json["value"].as_f64().unwrap(), ms as f64 / 1000.0);
+        }
+    }
+}

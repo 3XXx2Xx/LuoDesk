@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from "react";
+import React, { useMemo, useRef, useState } from "react";
 import { LyricPlayer } from "@applemusic-like-lyrics/react";
 import "@applemusic-like-lyrics/core/style.css";
 import {
@@ -108,6 +108,9 @@ export const MusicView: React.FC = () => {
   const [stageExpanded, setStageExpanded] = useState(false);
 
   const currentTimeMs = useInterpolatedPosition(music, clockOffsetMs, true);
+  const [dragPosMs, setDragPosMs] = useState<number | null>(null);
+  const draggingRangeRef = useRef(false);
+  const displayPosMs = dragPosMs ?? currentTimeMs;
   const coverUrl = resolveCoverUrl(music.coverUrl);
 
   const amllLines = useMemo(
@@ -120,10 +123,23 @@ export const MusicView: React.FC = () => {
   );
 
   const progressPct =
-    music.durationMs > 0 ? Math.min(100, (currentTimeMs / music.durationMs) * 100) : 0;
+    music.durationMs > 0 ? Math.min(100, (displayPosMs / music.durationMs) * 100) : 0;
 
   const handleSeekBar = (e: React.ChangeEvent<HTMLInputElement>) => {
     const nextMs = Number(e.target.value);
+    if (!Number.isFinite(nextMs)) return;
+    if (draggingRangeRef.current) {
+      setDragPosMs(nextMs);
+    } else {
+      void controlMusic({ action: "seek", positionMs: nextMs });
+    }
+  };
+
+  const commitSeekBar = (rawValue: string) => {
+    if (!draggingRangeRef.current) return;
+    draggingRangeRef.current = false;
+    const nextMs = Number(rawValue);
+    setDragPosMs(null);
     if (Number.isFinite(nextMs)) {
       void controlMusic({ action: "seek", positionMs: nextMs });
     }
@@ -176,15 +192,24 @@ export const MusicView: React.FC = () => {
               className="music-range"
               min={0}
               max={Math.max(1, music.durationMs)}
-              value={Math.min(music.durationMs || 1, currentTimeMs)}
+              value={Math.min(music.durationMs || 1, displayPosMs)}
+              onPointerDown={() => {
+                draggingRangeRef.current = true;
+              }}
               onChange={handleSeekBar}
+              onPointerUp={(e) => commitSeekBar(e.currentTarget.value)}
+              onPointerCancel={() => {
+                draggingRangeRef.current = false;
+                setDragPosMs(null);
+              }}
               aria-label="播放进度条"
               style={{
+                touchAction: "none",
                 background: `linear-gradient(to right, var(--lg-accent) ${progressPct}%, rgba(255,255,255,0.18) ${progressPct}%)`,
               }}
             />
             <div className="music-time-row">
-              <span>{formatDurationMs(currentTimeMs)}</span>
+              <span>{formatDurationMs(displayPosMs)}</span>
               <span>{formatDurationMs(music.durationMs)}</span>
             </div>
           </div>

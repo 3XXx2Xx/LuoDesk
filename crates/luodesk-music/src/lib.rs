@@ -4,6 +4,9 @@ use luodesk_protocol::*;
 use luodesk_storage::Storage;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+mod elog;
+#[cfg(any(windows, test))]
+mod orpheus;
 fn now() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -330,6 +333,8 @@ pub fn music_event(previous: &MusicState, current: &MusicState) -> Option<Domain
         || previous.title != current.title
         || previous.artist != current.artist
         || previous.album != current.album
+        || previous.song_id != current.song_id
+        || previous.duration_ms != current.duration_ms
         || previous.lyrics.is_some() != current.lyrics.is_some()
     {
         return Some(DomainEvent::MusicChanged {
@@ -377,6 +382,23 @@ struct PlaybackClock {
 }
 
 impl PlaybackClock {
+    fn sync_authoritative(
+        &mut self,
+        track_key: Option<&str>,
+        position_ms: i64,
+        now_ms: i64,
+    ) -> i64 {
+        if self.track_key.as_deref() == track_key && now_ms < self.last_tick_ms {
+            // An SMTC sample taken before a concurrent tablet seek must not
+            // overwrite the optimistic position published by control().
+            return self.estimated_pos_ms;
+        }
+        self.track_key = track_key.map(str::to_owned);
+        self.last_raw_smtc_pos_ms = position_ms.max(0);
+        self.seek(position_ms, now_ms);
+        self.estimated_pos_ms
+    }
+
     fn sync(
         &mut self,
         track_key: Option<&str>,
@@ -422,6 +444,7 @@ pub struct MusicService {
     lyrics: LyricsService,
     controller: std::sync::Arc<dyn MediaController>,
     clock: std::sync::Arc<std::sync::Mutex<PlaybackClock>>,
+    elog: std::sync::Arc<std::sync::Mutex<elog::ElogWatcher>>,
 }
 pub trait MediaController: Send + Sync {
     fn control(&self, payload: MusicControlPayload) -> ApiResult<()>;
@@ -431,7 +454,14 @@ impl MediaController for NativeController {
     fn control(&self, payload: MusicControlPayload) -> ApiResult<()> {
         #[cfg(windows)]
         {
-            smtc::control(payload)
+            if payload.action == MusicAction::Seek {
+                let position_ms = payload.position_ms.ok_or_else(|| {
+                    ApiError::new(ErrorCode::InvalidArgument, "seek requires positionMs")
+                })?;
+                smtc::control(payload).or_else(|_| orpheus::seek(position_ms))
+            } else {
+                smtc::control(payload)
+            }
         }
         #[cfg(not(windows))]
         {
@@ -442,7 +472,12 @@ impl MediaController for NativeController {
 }
 impl MusicService {
     pub fn new(state: StateStore, storage: Storage) -> Self {
-        Self::with_controller(state, storage, std::sync::Arc::new(NativeController))
+        let service = Self::with_controller(state, storage, std::sync::Arc::new(NativeController));
+        #[cfg(windows)]
+        {
+            *service.elog.lock().expect("elog lock") = elog::ElogWatcher::open_default();
+        }
+        service
     }
     pub fn with_controller(
         state: StateStore,
@@ -454,6 +489,8 @@ impl MusicService {
             lyrics: LyricsService::new(storage),
             controller,
             clock: std::sync::Arc::default(),
+            // Injected controllers never read the user's real CloudMusic log.
+            elog: std::sync::Arc::default(),
         }
     }
     pub async fn control(&self, p: MusicControlPayload) -> ApiResult<()> {
@@ -465,12 +502,16 @@ impl MusicService {
                 ));
             };
             let ts = now();
+            let position = i64::try_from(pos).map_err(|_| {
+                ApiError::new(ErrorCode::InvalidArgument, "positionMs out of range")
+            })?;
+            self.elog.lock().expect("elog lock").note_seek(position, ts);
             self.clock
                 .lock()
                 .expect("music clock lock")
-                .seek(pos as i64, ts);
+                .seek(position, ts);
             let mut cur = self.state.snapshot().music;
-            cur.position_ms = pos as i64;
+            cur.position_ms = position;
             cur.server_timestamp_ms = ts;
             let event = cur
                 .track_key
@@ -484,8 +525,9 @@ impl MusicService {
                 });
             self.state.set_music(cur, event);
             let controller = self.controller.clone();
-            let _ = tokio::task::spawn_blocking(move || controller.control(p)).await;
-            return Ok(());
+            return tokio::task::spawn_blocking(move || controller.control(p))
+                .await
+                .map_err(error)?;
         }
         let controller = self.controller.clone();
         tokio::task::spawn_blocking(move || controller.control(p))
@@ -493,9 +535,10 @@ impl MusicService {
             .map_err(error)?
     }
     pub async fn run(self) {
-        let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
+        let mut interval = tokio::time::interval(std::time::Duration::from_millis(500));
         let mut previous = MusicState::default();
         let mut attempted = None;
+        let mut lyrics_task: Option<tokio::task::JoinHandle<_>> = None;
         #[cfg(windows)]
         let watcher = smtc::Watcher::new();
         loop {
@@ -517,6 +560,42 @@ impl MusicService {
                 },
                 None,
             ));
+            if previous.track_key == current.track_key && current.song_id.is_none() {
+                current.song_id = previous.song_id;
+            }
+            let authoritative = self
+                .elog
+                .lock()
+                .expect("elog lock")
+                .poll()
+                .ok()
+                .flatten()
+                .filter(|snapshot| elog_matches(&current, snapshot));
+            if let Some(snapshot) = &authoritative {
+                current.song_id = snapshot.song_id.or(current.song_id);
+                if snapshot.duration_ms > 0 {
+                    current.duration_ms = snapshot.duration_ms;
+                }
+                if current.artist.is_empty() {
+                    current.artist = snapshot.artist.clone();
+                }
+                if current.album.is_empty() {
+                    current.album = snapshot.album.clone();
+                }
+                current.position_ms = snapshot.position_ms;
+                current.playback_state = if snapshot.ended {
+                    PlaybackState::Stopped
+                } else if snapshot.pausing {
+                    PlaybackState::Paused
+                } else {
+                    PlaybackState::Playing
+                };
+                current.playback_rate = if snapshot.pausing || snapshot.ended {
+                    0.0
+                } else {
+                    1.0
+                };
+            }
             if let Some(key) = current.track_key.clone() {
                 if let Some((mime, bytes)) = cover {
                     self.state.put_cover(key.clone(), mime, bytes);
@@ -527,40 +606,91 @@ impl MusicService {
                 }
                 if attempted.as_ref() != Some(&key) {
                     attempted = Some(key.clone());
-                    let resolved = if let Some(id) = current.song_id {
-                        Some((id, current.duration_ms))
-                    } else {
-                        self.lyrics
-                            .search_song_id(&current.title, &current.artist)
-                            .await
-                    };
-                    if let Some((id, fallback_dur)) = resolved {
-                        current.song_id = Some(id);
-                        if current.duration_ms <= 0 && fallback_dur > 0 {
-                            current.duration_ms = fallback_dur;
-                        }
-                        if let Ok(lyrics) = self.lyrics.get(&key, id).await {
-                            current.lyrics = Some(lyrics);
-                        }
+                    if let Some(task) = lyrics_task.take() {
+                        task.abort();
                     }
+                    let lyrics = self.lyrics.clone();
+                    let song = current.clone();
+                    // Network latency must not stall the 500ms playback sampler.
+                    lyrics_task = Some(tokio::spawn(async move {
+                        let resolved = if let Some(id) = song.song_id {
+                            Some((id, song.duration_ms))
+                        } else {
+                            lyrics.search_song_id(&song.title, &song.artist).await
+                        };
+                        let result = if let Some((id, duration)) = resolved {
+                            Some((id, duration, lyrics.get(&key, id).await.ok()))
+                        } else {
+                            None
+                        };
+                        (key, result)
+                    }));
                 } else if current.duration_ms <= 0 && previous.duration_ms > 0 {
                     current.duration_ms = previous.duration_ms;
                 }
+                if lyrics_task.as_ref().is_some_and(|task| task.is_finished())
+                    && let Some(task) = lyrics_task.take()
+                    && let Ok((key, Some((id, duration, lyrics)))) = task.await
+                    && current.track_key.as_ref() == Some(&key)
+                {
+                    if current.song_id.is_none() {
+                        current.song_id = Some(id);
+                    }
+                    if current.duration_ms <= 0 {
+                        current.duration_ms = duration;
+                    }
+                    current.lyrics = lyrics;
+                }
             }
             let ts = current.server_timestamp_ms;
-            let tracked_pos = self.clock.lock().expect("music clock lock").sync(
-                current.track_key.as_deref(),
-                current.position_ms,
-                current.duration_ms,
-                current.playback_state,
-                ts,
-            );
+            let mut clock = self.clock.lock().expect("music clock lock");
+            let tracked_pos = if authoritative.is_some() {
+                clock.sync_authoritative(current.track_key.as_deref(), current.position_ms, ts)
+            } else {
+                clock.sync(
+                    current.track_key.as_deref(),
+                    current.position_ms,
+                    current.duration_ms,
+                    current.playback_state,
+                    ts,
+                )
+            };
             current.position_ms = tracked_pos;
             let event = music_event(&previous, &current);
             self.state.set_music(current.clone(), event);
             previous = current;
         }
     }
+}
+fn elog_matches(current: &MusicState, snapshot: &elog::ElogSnapshot) -> bool {
+    if !current.connected {
+        return false;
+    }
+    if let Some(id) = current.song_id {
+        return snapshot.song_id == Some(id);
+    }
+    if snapshot.title.is_empty()
+        && snapshot.song_id.is_some()
+        && current
+            .source_app
+            .as_deref()
+            .is_some_and(|app| app.to_ascii_lowercase().contains("cloudmusic"))
+    {
+        return true;
+    }
+    fn normalized(s: &str) -> String {
+        s.chars()
+            .filter(|c| c.is_alphanumeric())
+            .flat_map(char::to_lowercase)
+            .collect()
+    }
+    let title = normalized(&current.title);
+    let logged = normalized(&snapshot.title);
+    !title.is_empty()
+        && !logged.is_empty()
+        && (title == logged
+            || (title.chars().count().min(logged.chars().count()) >= 3
+                && (title.contains(&logged) || logged.contains(&title))))
 }
 #[cfg(windows)]
 mod smtc {
@@ -714,6 +844,14 @@ mod smtc {
             MusicAction::Next => session.TrySkipNextAsync(),
             MusicAction::Previous => session.TrySkipPreviousAsync(),
             MusicAction::Seek => {
+                let can_seek = session
+                    .GetPlaybackInfo()
+                    .and_then(|p| p.Controls())
+                    .and_then(|c| c.IsPlaybackPositionEnabled())
+                    .unwrap_or(false);
+                if !can_seek {
+                    return Err(error("SMTC session does not support playback seek"));
+                }
                 let pos = p
                     .position_ms
                     .and_then(|p| p.checked_mul(10000))
@@ -807,6 +945,126 @@ mod smtc {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn authoritative_clock_accepts_forward_backward_zero_and_paused_positions() {
+        let mut clock = PlaybackClock::default();
+        for (position, time) in [
+            (10000, 1000),
+            (50000, 2000),
+            (2000, 3000),
+            (0, 4000),
+            (0, 4500),
+        ] {
+            assert_eq!(
+                clock.sync_authoritative(Some("track"), position, time),
+                position
+            );
+        }
+        assert_eq!(
+            clock.sync(Some("track"), 0, 60000, PlaybackState::Paused, 5000),
+            0
+        );
+        assert_eq!(
+            clock.sync(Some("track"), 0, 60000, PlaybackState::Playing, 5500),
+            500
+        );
+        assert_eq!(clock.sync_authoritative(Some("next"), 0, 6000), 0);
+        clock.seek(30000, 7000);
+        assert_eq!(clock.sync_authoritative(Some("next"), 0, 6500), 30000);
+    }
+
+    #[test]
+    fn elog_matching_requires_connected_track_and_rejects_conflicting_id() {
+        let mut current = MusicState {
+            connected: true,
+            title: "Example Song (Live)".into(),
+            ..Default::default()
+        };
+        let mut snapshot = elog::ElogSnapshot {
+            song_id: Some(42),
+            title: "example song".into(),
+            artist: String::new(),
+            album: String::new(),
+            duration_ms: 100000,
+            position_ms: 0,
+            pausing: false,
+            ended: false,
+        };
+        assert!(elog_matches(&current, &snapshot));
+        current.song_id = Some(43);
+        assert!(!elog_matches(&current, &snapshot));
+        current.song_id = Some(42);
+        snapshot.title = "different".into();
+        assert!(elog_matches(&current, &snapshot));
+        current.connected = false;
+        assert!(!elog_matches(&current, &snapshot));
+        current.connected = true;
+        current.song_id = None;
+        snapshot.title.clear();
+        assert!(!elog_matches(&current, &snapshot));
+    }
+
+    struct RejectControl;
+    impl MediaController for RejectControl {
+        fn control(&self, _: MusicControlPayload) -> ApiResult<()> {
+            Err(error("test controller rejected seek"))
+        }
+    }
+    #[tokio::test]
+    async fn seek_publishes_immediately_and_propagates_controller_failure() {
+        let storage = Storage::open(":memory:").await.unwrap();
+        let state = StateStore::new("test".into());
+        state.set_music(
+            MusicState {
+                track_key: Some("test-track".into()),
+                duration_ms: 100000,
+                ..Default::default()
+            },
+            None,
+        );
+        let service = MusicService::with_controller(
+            state.clone(),
+            storage,
+            std::sync::Arc::new(RejectControl),
+        );
+        assert!(service.elog.lock().unwrap().snapshot(now()).is_none());
+        let mut events = state.events.subscribe();
+        let result = service
+            .control(MusicControlPayload {
+                action: MusicAction::Seek,
+                position_ms: Some(42500),
+            })
+            .await;
+        assert_eq!(result.unwrap_err().message, "test controller rejected seek");
+        assert_eq!(state.snapshot().music.position_ms, 42500);
+        assert_eq!(service.clock.lock().unwrap().estimated_pos_ms, 42500);
+        let event = events.try_recv().unwrap();
+        assert!(matches!(
+            event.event,
+            DomainEvent::MusicProgressUpdated {
+                position_ms: 42500,
+                ..
+            }
+        ));
+        assert!(
+            service
+                .control(MusicControlPayload {
+                    action: MusicAction::Seek,
+                    position_ms: None
+                })
+                .await
+                .is_err()
+        );
+        assert!(
+            service
+                .control(MusicControlPayload {
+                    action: MusicAction::Seek,
+                    position_ms: Some(u64::MAX)
+                })
+                .await
+                .is_err()
+        );
+    }
     #[test]
     fn lrc_offsets_multiple_timestamps_and_translation() {
         let l = parse_lrc("[offset:10]\n[00:01.25][00:02.500]hello\n[00:03]world");

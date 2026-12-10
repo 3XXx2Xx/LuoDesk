@@ -1,4 +1,4 @@
-import React, { useMemo } from "react";
+import React, { useMemo, useRef, useState } from "react";
 import { LyricPlayer } from "@applemusic-like-lyrics/react";
 import "@applemusic-like-lyrics/core/style.css";
 import {
@@ -170,6 +170,16 @@ export const DashboardView: React.FC = () => {
   const music = snapshot.music;
   const coverUrl = resolveCoverUrl(music.coverUrl);
   const posMs = useInterpolatedPosition(music, clockOffsetMs, isLiveOrDemo);
+  const [dragPosMs, setDragPosMs] = useState<number | null>(null);
+  const draggingTrackRef = useRef(false);
+  const displayPosMs = dragPosMs ?? posMs;
+
+  const computeTrackMs = (el: HTMLDivElement, clientX: number): number => {
+    const rect = el.getBoundingClientRect();
+    if (rect.width <= 0 || music.durationMs <= 0) return 0;
+    const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+    return Math.round(ratio * music.durationMs);
+  };
 
   const lyricLines = music.lyrics?.lines ?? [];
   const amllLines = useMemo(
@@ -248,7 +258,8 @@ export const DashboardView: React.FC = () => {
     );
   }
 
-  const progressPct = music.durationMs > 0 ? Math.min(100, (posMs / music.durationMs) * 100) : 0;
+  const progressPct =
+    music.durationMs > 0 ? Math.min(100, (displayPosMs / music.durationMs) * 100) : 0;
   const sys = snapshot.system;
   const memGbUsed = (sys.memoryUsedMb / 1024).toFixed(1);
   const memGbTotal = (sys.memoryTotalMb / 1024).toFixed(0);
@@ -359,7 +370,7 @@ export const DashboardView: React.FC = () => {
 
         <div className="dash-music-footer">
           <div className="dash-progress-row">
-            <span className="dash-time-code">{formatDurationMs(posMs)}</span>
+            <span className="dash-time-code">{formatDurationMs(displayPosMs)}</span>
             <div
               className="dash-progress-track is-interactive"
               role="slider"
@@ -368,14 +379,35 @@ export const DashboardView: React.FC = () => {
               aria-valuenow={Math.round(progressPct)}
               aria-valuemin={0}
               aria-valuemax={100}
-              onClick={(e) => {
+              style={{ touchAction: "none" }}
+              onPointerDown={(e) => {
                 if (music.durationMs <= 0) return;
-                const rect = e.currentTarget.getBoundingClientRect();
-                const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
-                void controlMusic({
-                  action: "seek",
-                  positionMs: Math.round(ratio * music.durationMs),
-                });
+                draggingTrackRef.current = true;
+                e.currentTarget.setPointerCapture(e.pointerId);
+                setDragPosMs(computeTrackMs(e.currentTarget, e.clientX));
+              }}
+              onPointerMove={(e) => {
+                if (!draggingTrackRef.current || music.durationMs <= 0) return;
+                setDragPosMs(computeTrackMs(e.currentTarget, e.clientX));
+              }}
+              onPointerUp={(e) => {
+                if (!draggingTrackRef.current) return;
+                draggingTrackRef.current = false;
+                if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+                  e.currentTarget.releasePointerCapture(e.pointerId);
+                }
+                const targetMs = computeTrackMs(e.currentTarget, e.clientX);
+                setDragPosMs(null);
+                if (music.durationMs > 0) {
+                  void controlMusic({
+                    action: "seek",
+                    positionMs: targetMs,
+                  });
+                }
+              }}
+              onPointerCancel={() => {
+                draggingTrackRef.current = false;
+                setDragPosMs(null);
               }}
             >
               <div className="dash-progress-fill" style={{ width: `${progressPct}%` }} />

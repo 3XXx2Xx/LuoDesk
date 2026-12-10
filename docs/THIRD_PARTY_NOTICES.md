@@ -43,6 +43,7 @@ LuoDesk 前端直接引入 `@applemusic-like-lyrics/react` 与 `@applemusic-like
 - `slopus/happy`、`lezi-fun/codex-webui`、`isgeles/codexremote`：多端 Agent 会话流与审批交互模式调研参考。
 - `AvenalJ/AntigravityMobile`、`DrOpenSource/AG-Remote`、`Belal33/antigravity-mobile-proxy`、`d3bj-works/agr`：Antigravity 远程监控边界与安全隔离参考。
 - `ZiweiZhou99/MyLyrics`、`maker114/netease-lyric-api`：Windows SMTC 与网易云歌词同步思路参考。
+- `jx70/dsh-cloudmusic-player`（MIT）：网易云音乐 3.x `orpheus://` `--webcmd` 进度跳转协议、静默窗口防闪屏机制与 `cloudmusic.elog` 逐字节置换解码参考。
 
 ## 4. 视觉与角色素材声明
 
