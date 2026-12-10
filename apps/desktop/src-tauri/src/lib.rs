@@ -385,9 +385,9 @@ pub fn run() {
     let desktop_state = DesktopState {
         inner: Arc::new(Mutex::new(DesktopInner {
             handle: None,
-            bind: "0.0.0.0".into(),
+            bind: "127.0.0.1".into(),
             port: 17890,
-            usb_only: false,
+            usb_only: true,
             static_dir: resolve_static_dir(),
             db_path: resolve_db_path(),
         })),
@@ -454,6 +454,24 @@ pub fn run() {
             tauri::async_runtime::spawn(async move {
                 if let Err(err) = boot_embedded_server(&startup).await {
                     startup.log(format!("启动内嵌服务失败: {err}"));
+                    return;
+                }
+                // Silent USB ADB hot-plug auto-binder (zero network interface impact)
+                let mut tick = tokio::time::interval(std::time::Duration::from_secs(4));
+                loop {
+                    tick.tick().await;
+                    let app_state = {
+                        let inner = startup.inner.lock().await;
+                        inner.handle.as_ref().map(|h| h.state.clone())
+                    };
+                    if let Some(s) = app_state {
+                        if let Some(devices) = s.transports.auto_bind_if_needed().await {
+                            startup.log(format!(
+                                "检测到有线 USB 平板，已自动建立 ADB 直连转发 ({:?} -> http://127.0.0.1:{})",
+                                devices, s.transports.port
+                            ));
+                        }
+                    }
                 }
             });
             Ok(())

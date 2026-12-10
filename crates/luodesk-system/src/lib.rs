@@ -93,6 +93,43 @@ async fn output(program: &std::path::Path, args: &[&str]) -> Option<String> {
     }
     Some(String::from_utf8_lossy(&result.stdout).into_owned())
 }
+pub fn find_adb_executable() -> Option<PathBuf> {
+    let exe_name = if cfg!(windows) { "adb.exe" } else { "adb" };
+    if let Some(found) = find_executable(exe_name) {
+        return Some(found);
+    }
+    #[cfg(windows)]
+    {
+        if let Some(local_app) = std::env::var_os("LOCALAPPDATA") {
+            let base = PathBuf::from(local_app);
+            let sdk = base.join("Android/Sdk/platform-tools/adb.exe");
+            if sdk.is_file() {
+                return Some(sdk);
+            }
+            let winget_pkgs = base.join("Microsoft/WinGet/Packages");
+            if let Ok(entries) = std::fs::read_dir(winget_pkgs) {
+                for entry in entries.flatten() {
+                    if entry
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with("Google.PlatformTools")
+                    {
+                        let candidate = entry.path().join("platform-tools/adb.exe");
+                        if candidate.is_file() {
+                            return Some(candidate);
+                        }
+                    }
+                }
+            }
+        }
+        let fallback = PathBuf::from(r"C:\platform-tools\adb.exe");
+        if fallback.is_file() {
+            return Some(fallback);
+        }
+    }
+    None
+}
+
 #[derive(Clone)]
 pub struct TransportProbe {
     pub bind_address: String,
@@ -104,8 +141,11 @@ impl TransportProbe {
         Self {
             bind_address,
             port,
-            adb_path: find_executable(if cfg!(windows) { "adb.exe" } else { "adb" }),
+            adb_path: find_adb_executable(),
         }
+    }
+    fn resolve_adb(&self) -> Option<PathBuf> {
+        self.adb_path.clone().or_else(find_adb_executable)
     }
     pub async fn probe(&self) -> TransportStatus {
         let mut status = TransportStatus {
@@ -113,7 +153,8 @@ impl TransportProbe {
             port: self.port,
             ..Default::default()
         };
-        if let Some(adb) = &self.adb_path {
+        let adb_bin = self.resolve_adb();
+        if let Some(adb) = &adb_bin {
             status.adb_available = output(adb, &["version"]).await.is_some();
             if let Some(text) = output(adb, &["devices"]).await {
                 status.adb_devices = text
@@ -206,7 +247,7 @@ impl TransportProbe {
         status
     }
     pub async fn bind_usb_adb_reverse(&self) -> ApiResult<TransportStatus> {
-        let adb = self.adb_path.as_ref().ok_or_else(|| {
+        let adb = self.resolve_adb().ok_or_else(|| {
             ApiError::new(ErrorCode::AgentUnavailable, "adb executable not found")
         })?;
         let status = self.probe().await;
@@ -218,7 +259,7 @@ impl TransportProbe {
         }
         let port = format!("tcp:{}", self.port);
         for id in status.adb_devices {
-            if output(adb, &["-s", &id, "reverse", &port, &port])
+            if output(&adb, &["-s", &id, "reverse", &port, &port])
                 .await
                 .is_none()
             {
@@ -229,6 +270,20 @@ impl TransportProbe {
             }
         }
         Ok(self.probe().await)
+    }
+    /// Silently ensures `adb reverse` is active whenever an authorized USB device is plugged in.
+    /// Returns `Some(devices)` when a fresh binding was established.
+    pub async fn auto_bind_if_needed(&self) -> Option<Vec<String>> {
+        let status = self.probe().await;
+        if status.adb_available
+            && !status.adb_devices.is_empty()
+            && !status.adb_reverse_active
+            && let Ok(bound) = self.bind_usb_adb_reverse().await
+            && bound.adb_reverse_active
+        {
+            return Some(bound.adb_devices);
+        }
+        None
     }
 }
 pub fn classify_interface(description: &str) -> ConnectionTransport {
