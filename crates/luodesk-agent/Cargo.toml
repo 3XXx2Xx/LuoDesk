@@ -1,0 +1,10 @@
+﻿[package]
+name = "luodesk-agent"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+luodesk-protocol.workspace = true
+luodesk-core.workspace = true
+async-trait.workspace = true
