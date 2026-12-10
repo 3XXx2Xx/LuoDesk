@@ -366,6 +366,85 @@ export interface StateSnapshot {
 | `GET` | `/api/v1/system/metrics` | Bearer | 获取最新硬件监控指标 |
 | `GET` | `/api/v1/audit/approvals` | Bearer / 本机 | 查询审批审计日志 |
 
+### 4.1 精确 REST 请求与响应 DTO（FROZEN）
+
+- **列表端点**（`GET /api/v1/devices`、`GET /api/v1/agents`、`GET /api/v1/sessions`、`GET /api/v1/approvals`、`GET /api/v1/audit/approvals`）：直接返回顶层 JSON 数组 `[...]`，**不**外包 `{ items: [...] }`。
+- **无返回值动作端点**（`DELETE /api/v1/devices/:deviceId`、`POST /api/v1/sessions/:sessionId/messages`、`POST /api/v1/sessions/:sessionId/abort`、`POST /api/v1/music/control`）：成功一律返回 **`204 No Content`**（空响应体）。
+- **精确 DTO 定义**：
+
+```ts
+export interface HealthResponse {
+  status: string;           // "ok"
+  protocolVersion: string;  // "1.0.0"
+  uptimeSeconds: number;
+  hostName: string;
+}
+
+export interface PairingCompleteRequest {
+  pairingCode?: string;
+  pairingToken?: string;
+  deviceName: string;
+  platform: string;
+}
+
+export interface PairingServerInfo {
+  hostName: string;
+  protocolVersion: string;
+}
+
+export interface PairingCompleteResponse {
+  deviceId: string;
+  deviceToken: string;
+  serverInfo: PairingServerInfo;
+}
+
+export interface CreateSessionRequest {
+  agentId: string;
+  projectPath?: string;
+  title?: string;
+}
+
+export interface SendMessageRequest {
+  agentId: string;
+  content: string;
+}
+
+export interface AbortSessionRequest {
+  agentId: string;
+}
+
+export interface SessionDetailResponse {
+  session: SessionSummary;
+  messages: ChatMessage[];
+  tools: ToolExecutionRecord[];
+  diffs: FileDiffRecord[];
+  approvals: ApprovalRequestItem[];
+}
+
+export interface MusicControlPayload {
+  action: "play" | "pause" | "toggle" | "next" | "previous" | "seek";
+  positionMs?: number;
+}
+
+export interface ApprovalAuditEntry {
+  id: number;
+  approvalId: string;
+  requestId: string;
+  agentId: string;
+  sessionId: string;
+  kind: ApprovalKind;
+  riskLevel: RiskLevel;
+  decision: "approve" | "deny";
+  resolvedByDeviceId?: string;
+  note?: string;
+  idempotencyKey: string;
+  createdAtMs: number;
+}
+```
+- `POST /api/v1/transports/usb/bind` 成功返回最新 `TransportStatus`（`200 OK`）。
+- `POST /api/v1/sessions` 成功返回新建 `SessionSummary`（`201 Created` 或 `200 OK`）。
+- `POST /api/v1/approvals/:approvalId/resolve` 成功返回更新后的 `ApprovalRequestItem`（`200 OK`）。
+
 ---
 
 ## 5. WebSocket 事件协议 (`/ws/v1`)
