@@ -250,13 +250,67 @@ mod native {
         was_front: bool,
         fg_before: usize,
         z_anchor: usize,
+        user_took_over: bool,
     }
     impl Drop for Guard {
         fn drop(&mut self) {
+            let main = HWND(self.main as *mut _);
+            unsafe {
+                if IsWindow(main).as_bool() {
+                    stop_flash(main);
+                    if !self.user_took_over && (self.was_hidden || self.was_iconic) {
+                        let _ = ShowWindow(main, SW_HIDE);
+                    }
+                }
+            }
             for layer in &self.layers {
                 layer.restore();
             }
+            unsafe {
+                if IsWindow(main).as_bool() {
+                    if !self.user_took_over && self.was_iconic {
+                        let _ = ShowWindow(main, SW_SHOWMINNOACTIVE);
+                    }
+                    stop_flash(main);
+                }
+            }
         }
+    }
+
+    unsafe fn stop_flash(hwnd: HWND) {
+        if hwnd.0.is_null() {
+            return;
+        }
+        let info = FLASHWINFO {
+            cbSize: std::mem::size_of::<FLASHWINFO>() as u32,
+            hwnd,
+            dwFlags: FLASHW_STOP,
+            uCount: 0,
+            dwTimeout: 0,
+        };
+        unsafe {
+            let _ = FlashWindowEx(&info);
+        }
+    }
+
+    /// True if `hwnd` currently sits above `other` in Z-order.
+    unsafe fn is_above_in_z_order(hwnd: HWND, other: HWND) -> bool {
+        if hwnd.0.is_null() || other.0.is_null() || hwnd == other {
+            return false;
+        }
+        let mut cur = unsafe { GetWindow(hwnd, GW_HWNDNEXT) }.ok();
+        let mut hops = 0;
+        while let Some(next) = cur.filter(|h| !h.0.is_null()) {
+            if next == other {
+                return true;
+            }
+            hops += 1;
+            if hops > 64 {
+                break;
+            }
+            cur = unsafe { GetWindow(next, GW_HWNDNEXT) }.ok();
+        }
+        false
     }
 
     unsafe fn window_class(hwnd: HWND) -> String {
@@ -411,9 +465,18 @@ mod native {
                 was_front,
                 fg_before: foreground.0 as usize,
                 z_anchor,
+                user_took_over: false,
             };
-            // Only make the window transparent when it was hidden/minimized before seek.
+            // When CloudMusic was hidden in tray or minimized, detach its taskbar button
+            // (WS_EX_TOOLWINDOW, no WS_EX_APPWINDOW) and make it alpha=0 before sending
+            // orpheus:// so Windows Shell never fires FLASHW_TRAY or wakes an auto-hide taskbar.
             if hidden || iconic {
+                unsafe {
+                    if iconic {
+                        let _ = ShowWindow(hwnd, SW_HIDE);
+                    }
+                    stop_flash(hwnd);
+                }
                 for window in std::iter::once(main).chain(shadows) {
                     unsafe {
                         let exstyle = GetWindowLongW(window.handle(), GWL_EXSTYLE);
@@ -421,11 +484,10 @@ mod native {
                             hwnd: window.hwnd,
                             exstyle,
                         });
-                        SetWindowLongW(
-                            window.handle(),
-                            GWL_EXSTYLE,
-                            exstyle | WS_EX_LAYERED.0 as i32,
-                        );
+                        let suppressed =
+                            (exstyle | WS_EX_LAYERED.0 as i32 | WS_EX_TOOLWINDOW.0 as i32)
+                                & !(WS_EX_APPWINDOW.0 as i32);
+                        SetWindowLongW(window.handle(), GWL_EXSTYLE, suppressed);
                         SetLayeredWindowAttributes(window.handle(), COLORREF(0), 0, LWA_ALPHA)
                             .map_err(error)?;
                     }
@@ -443,8 +505,8 @@ mod native {
                 let mut saw_popup = false;
                 loop {
                     {
-                        let slot = GUARD.lock().unwrap_or_else(|e| e.into_inner());
-                        let Some(g) = slot.as_ref().filter(|g| {
+                        let mut slot = GUARD.lock().unwrap_or_else(|e| e.into_inner());
+                        let Some(g) = slot.as_mut().filter(|g| {
                             g.generation == generation
                                 && GUARD_GEN.load(Ordering::SeqCst) == generation
                         }) else {
@@ -456,26 +518,31 @@ mod native {
                                 break;
                             }
                             let visible = IsWindowVisible(hwnd).as_bool();
-                            let iconic = IsIconic(hwnd).as_bool();
                             let fg_now = GetForegroundWindow();
                             let stole_fg = !g.was_front
                                 && (fg_now == hwnd || g.shadows.contains(&(fg_now.0 as usize)));
-                            let popped_up = (g.was_hidden && visible)
-                                || (g.was_iconic && visible && !iconic)
-                                || stole_fg;
+                            let z_climbed = !g.was_hidden
+                                && !g.was_iconic
+                                && !g.was_front
+                                && ((g.z_anchor != 0
+                                    && is_above_in_z_order(hwnd, HWND(g.z_anchor as *mut _)))
+                                    || (g.fg_before != 0
+                                        && is_above_in_z_order(hwnd, HWND(g.fg_before as *mut _))));
+                            let popped_up = ((g.was_hidden || g.was_iconic) && visible)
+                                || stole_fg
+                                || z_climbed;
+                            // Continuously extinguish any FLASHW_TRAY attention bar so Windows 11
+                            // auto-hide taskbar never stays stuck open.
+                            if !g.was_front && start.elapsed() < Duration::from_millis(3000) {
+                                stop_flash(hwnd);
+                            }
                             if popped_up {
                                 if user_clicked_cloudmusic_or_taskbar(g.pid) {
+                                    g.user_took_over = true;
                                     break;
                                 }
                                 if g.was_hidden || g.was_iconic {
-                                    let _ = ShowWindow(
-                                        hwnd,
-                                        if g.was_hidden {
-                                            SW_HIDE
-                                        } else {
-                                            SW_SHOWMINNOACTIVE
-                                        },
-                                    );
+                                    let _ = ShowWindow(hwnd, SW_HIDE);
                                     for &sh in &g.shadows {
                                         let _ = ShowWindow(HWND(sh as *mut _), SW_HIDE);
                                     }
@@ -508,6 +575,7 @@ mod native {
                                         );
                                     }
                                 }
+                                stop_flash(hwnd);
                                 if !g.was_front && g.fg_before != 0 {
                                     restore_foreground(HWND(g.fg_before as *mut _));
                                 }
@@ -569,7 +637,9 @@ mod native {
                         }
                         for w in visible_cm {
                             unsafe {
+                                stop_flash(w.handle());
                                 let _ = ShowWindow(w.handle(), SW_HIDE);
+                                stop_flash(w.handle());
                             }
                         }
                         if fg_before != 0 {
