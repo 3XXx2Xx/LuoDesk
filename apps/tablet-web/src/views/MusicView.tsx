@@ -7,14 +7,15 @@ import {
   Maximize2,
   Minimize2,
   Minus,
-  Pause,
-  Play,
   Plus,
-  SkipBack,
-  SkipForward,
   Type,
 } from "lucide-react";
 import { GlassButton, GlassPill, GlassSurface, useTheme } from "../design-system";
+import {
+  MusicPlaylistModal,
+  MusicSourceBadge,
+  NeteaseTransportBar,
+} from "../components/NeteaseMusicControls";
 import { useApp } from "../state/AppContext";
 import { useInterpolatedPosition } from "../hooks/useInterpolatedPosition";
 import {
@@ -106,12 +107,23 @@ export const MusicView: React.FC = () => {
   const [fontScale, setFontScale] = useState(1.0);
   const [showTranslation, setShowTranslation] = useState(true);
   const [stageExpanded, setStageExpanded] = useState(false);
+  const [playlistOpen, setPlaylistOpen] = useState(false);
 
   const currentTimeMs = useInterpolatedPosition(music, clockOffsetMs, true);
   const [dragPosMs, setDragPosMs] = useState<number | null>(null);
   const draggingRangeRef = useRef(false);
   const displayPosMs = dragPosMs ?? currentTimeMs;
   const coverUrl = resolveCoverUrl(music.coverUrl);
+  const [coverRetry, setCoverRetry] = useState(0);
+  const effectiveCoverUrl = useMemo(() => {
+    if (!coverUrl) return undefined;
+    if (coverRetry <= 0) return coverUrl;
+    const sep = coverUrl.includes("?") ? "&" : "?";
+    return `${coverUrl}${sep}r=${coverRetry}`;
+  }, [coverUrl, coverRetry]);
+  React.useEffect(() => {
+    setCoverRetry(0);
+  }, [coverUrl]);
 
   const amllLines = useMemo(
     () =>
@@ -163,8 +175,18 @@ export const MusicView: React.FC = () => {
         <GlassSurface elevation="elevated" rounded="xl" className="music-left-panel">
           <div className="music-cover-stage">
             <div className="music-cover-glow" aria-hidden="true" />
-            {coverUrl ? (
-              <img src={coverUrl} alt={music.title || "Album Art"} className="music-cover-img" />
+            {effectiveCoverUrl ? (
+              <img
+                key={effectiveCoverUrl}
+                src={effectiveCoverUrl}
+                alt={music.title || "Album Art"}
+                className="music-cover-img"
+                onError={() => {
+                  if (coverRetry < 2) {
+                    window.setTimeout(() => setCoverRetry((n) => n + 1), 800);
+                  }
+                }}
+              />
             ) : (
               <div className="music-cover-placeholder">
                 <Disc3 size={72} />
@@ -177,7 +199,11 @@ export const MusicView: React.FC = () => {
               <GlassPill tone="accent">
                 {music.lyrics?.hasWordTimings ? "AMLL 逐字同步" : "AMLL 歌词舞台"}
               </GlassPill>
-              {music.sourceApp && <span className="music-source-app">{music.sourceApp}</span>}
+              {music.sourceApp && (
+                <span className="music-source-app">
+                  <MusicSourceBadge music={music} compact />
+                </span>
+              )}
             </div>
             <h1 className="music-title">{music.title || "等待音乐播放"}</h1>
             <p className="music-artist">
@@ -214,35 +240,16 @@ export const MusicView: React.FC = () => {
             </div>
           </div>
 
-          <div className="music-controls-row">
-            <GlassButton
-              size="icon"
-              variant="ghost"
-              aria-label="上一首"
-              onClick={() => void controlMusic({ action: "previous" })}
-            >
-              <SkipBack size={20} />
-            </GlassButton>
-            <GlassButton
-              size="lg"
-              variant="primary"
-              aria-label={music.playbackState === "playing" ? "暂停" : "播放"}
-              className="music-play-main"
-              onClick={() => void controlMusic({ action: "toggle" })}
-            >
-              {music.playbackState === "playing" ? <Pause size={22} /> : <Play size={22} />}
-            </GlassButton>
-            <GlassButton
-              size="icon"
-              variant="ghost"
-              aria-label="下一首"
-              onClick={() => void controlMusic({ action: "next" })}
-            >
-              <SkipForward size={20} />
-            </GlassButton>
-          </div>
+          <NeteaseTransportBar
+            music={music}
+            variant="stage"
+            onControl={controlMusic}
+            onOpenPlaylist={() => setPlaylistOpen(true)}
+          />
         </GlassSurface>
       )}
+
+      <MusicPlaylistModal open={playlistOpen} onClose={() => setPlaylistOpen(false)} />
 
       {/* Right: AMLL LyricPlayer Stage */}
       <GlassSurface elevation="base" rounded="xl" className="music-lyrics-panel">

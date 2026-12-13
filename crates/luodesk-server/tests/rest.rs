@@ -188,6 +188,67 @@ fn value(bytes: &[u8]) -> Value {
     serde_json::from_slice(bytes).unwrap()
 }
 #[tokio::test]
+async fn music_playlist_and_control_extensions_are_authenticated() {
+    let (state, app, token, _) = setup().await;
+    let path = "/api/v1/music/playlist";
+    assert_eq!(
+        request(&app, "GET", path, None, None, false, &[]).await.0,
+        401
+    );
+    let control = "/api/v1/music/control";
+    for action in ["set_play_mode", "play_track", "toggle_like"] {
+        let body = json!({"action":action});
+        assert_eq!(
+            request(&app, "POST", control, None, Some(body.clone()), false, &[])
+                .await
+                .0,
+            401
+        );
+        assert_eq!(
+            request(&app, "POST", control, Some(&token), Some(body), false, &[])
+                .await
+                .0,
+            400
+        );
+    }
+    state.store.set_music(
+        MusicState {
+            connected: true,
+            song_id: Some(17),
+            ..Default::default()
+        },
+        None,
+    );
+    let (status, body) = request(&app, "GET", path, Some(&token), None, false, &[]).await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        value(&body),
+        json!({"currentSongId":17,"total":0,"tracks":[]})
+    );
+    for payload in [
+        json!({"action":"set_play_mode","playMode":"single_loop"}),
+        json!({"action":"play_track","songId":17}),
+        json!({"action":"toggle_like","liked":false,"songId":17}),
+        json!({"action":"toggle_like"}),
+    ] {
+        let (status, body) = request(
+            &app,
+            "POST",
+            control,
+            Some(&token),
+            Some(payload),
+            false,
+            &[],
+        )
+        .await;
+        assert_eq!(status, 204);
+        assert!(body.is_empty());
+    }
+    let music = state.store.snapshot().music;
+    assert_eq!(music.liked, Some(true));
+    assert_eq!(music.play_mode, Some(MusicPlayMode::SingleLoop));
+}
+#[tokio::test]
 async fn frozen_rest_contract_and_access_control() {
     let (state, app, token, _) = setup().await;
     let (code, b) = request(&app, "GET", "/api/v1/health", None, None, false, &[]).await;
@@ -331,11 +392,12 @@ async fn frozen_rest_contract_and_access_control() {
         .store
         .put_cover("track".into(), "image/png".into(), vec![137, 80, 78, 71]);
     let req = Request::builder()
-        .uri("/api/v1/music/cover/track")
+        .uri("/api/v1/music/cover/track?v=1234567890abcdef")
         .body(Body::empty())
         .unwrap();
     let response = app.clone().oneshot(req).await.unwrap();
     assert_eq!(response.headers()["Content-Type"], "image/png");
+    assert_eq!(response.headers()["Cache-Control"], "no-cache");
     assert_eq!(
         response
             .into_body()

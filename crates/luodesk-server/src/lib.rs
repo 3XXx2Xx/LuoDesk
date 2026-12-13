@@ -204,6 +204,7 @@ pub fn build_router(state: AppState, static_dir: Option<PathBuf>) -> Router {
             post(resolve_approval),
         )
         .route("/api/v1/music/state", get(music_state))
+        .route("/api/v1/music/playlist", get(music_playlist))
         .route("/api/v1/music/cover/{trackKey}", get(cover))
         .route("/api/v1/music/control", post(music_control))
         .route("/api/v1/system/metrics", get(metrics))
@@ -469,6 +470,11 @@ async fn resolve_approval(
 async fn music_state(State(s): State<AppState>) -> Json<MusicState> {
     Json(s.store.snapshot().music)
 }
+async fn music_playlist(State(s): State<AppState>) -> Result<Json<MusicPlaylistResponse>> {
+    tokio::task::spawn_blocking(move || Json(s.music.playlist()))
+        .await
+        .map_err(|e| HttpError(internal(e)))
+}
 async fn cover(State(s): State<AppState>, Path(key): Path<String>) -> Result<Response> {
     let (mime, bytes) = s
         .store
@@ -477,6 +483,7 @@ async fn cover(State(s): State<AppState>, Path(key): Path<String>) -> Result<Res
     Response::builder()
         .status(200)
         .header(header::CONTENT_TYPE, mime)
+        .header(header::CACHE_CONTROL, "no-cache")
         .body(Body::from(bytes))
         .map_err(|e| HttpError(internal(e)))
 }

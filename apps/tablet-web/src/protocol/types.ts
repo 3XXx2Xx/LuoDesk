@@ -206,6 +206,8 @@ export interface MusicLyrics {
   rawTranslatedLrc?: string;
 }
 
+export type MusicPlayMode = "order" | "list_loop" | "single_loop" | "shuffle";
+
 export interface MusicState {
   connected: boolean;
   sourceApp?: string;
@@ -220,14 +222,47 @@ export interface MusicState {
   positionMs: number;
   playbackRate: number;
   serverTimestampMs: number;
+  liked?: boolean;
+  playMode?: MusicPlayMode;
+  playlistCount?: number;
   lyrics?: MusicLyrics;
 }
 
-export type MusicControlAction = "play" | "pause" | "toggle" | "next" | "previous" | "seek";
+export type MusicControlAction =
+  | "play"
+  | "pause"
+  | "toggle"
+  | "next"
+  | "previous"
+  | "seek"
+  | "toggle_like"
+  | "set_play_mode"
+  | "play_track";
 
 export interface MusicControlPayload {
   action: MusicControlAction;
   positionMs?: number;
+  liked?: boolean;
+  playMode?: MusicPlayMode;
+  songId?: number;
+}
+
+export interface MusicPlaylistTrack {
+  songId: number;
+  title: string;
+  artist: string;
+  album: string;
+  durationMs: number;
+  coverUrl?: string;
+  sourceName?: string;
+  displayOrder: number;
+}
+
+export interface MusicPlaylistResponse {
+  sourceName?: string;
+  currentSongId?: number;
+  total: number;
+  tracks: MusicPlaylistTrack[];
 }
 
 // 3.5 System hardware metrics, transports & device authorization

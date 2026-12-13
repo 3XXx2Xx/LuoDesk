@@ -1,4 +1,5 @@
 //! Bounded, incremental reader for CloudMusic's byte-substituted playback log.
+use luodesk_protocol::MusicPlayMode;
 use std::{
     fs::File,
     io::{self, Read, Seek, SeekFrom},
@@ -65,6 +66,8 @@ impl Metadata {
 
 #[derive(Clone, Debug)]
 pub struct ElogSnapshot {
+    pub liked: Option<bool>,
+    pub play_mode: Option<MusicPlayMode>,
     pub song_id: Option<u64>,
     pub title: String,
     pub artist: String,
@@ -77,6 +80,8 @@ pub struct ElogSnapshot {
 
 #[derive(Default)]
 pub struct ElogWatcher {
+    liked: Option<bool>,
+    play_mode: Option<MusicPlayMode>,
     path: Option<PathBuf>,
     preloaded: bool,
     offset: u64,
@@ -161,10 +166,19 @@ impl ElogWatcher {
                 }
                 let line = decode(encoded);
                 let line = String::from_utf8_lossy(&line);
-                if line.contains("playOneTrackInPlayingList") || line.contains("checkPlayPrivilege")
+                if found.is_none()
+                    && (line.contains("playOneTrackInPlayingList")
+                        || line.contains("checkPlayPrivilege"))
                 {
                     found = Some(cursor);
-                    break;
+                } else if found.is_some() {
+                    // Playback is replayed from the latest start only. Restore independent
+                    // menu/mode signals preceding it, newest first in the same bounded read.
+                    self.play_mode = self.play_mode.or_else(|| parse_mode(&line));
+                    self.liked = self.liked.or_else(|| tray_like(&line));
+                    if self.play_mode.is_some() && self.liked.is_some() {
+                        break;
+                    }
                 }
                 cursor = cursor.saturating_sub(1);
             }
@@ -250,6 +264,8 @@ impl ElogWatcher {
             position_ms = position_ms.min(self.meta.duration_ms);
         }
         Some(ElogSnapshot {
+            liked: self.liked,
+            play_mode: self.play_mode,
             song_id: self.meta.song_id,
             title: self.meta.title.clone(),
             artist: self.meta.artist.clone(),
@@ -262,12 +278,25 @@ impl ElogWatcher {
     }
 
     fn apply_line(&mut self, line: &str, t: i64) {
+        if let Some(mode) = parse_mode(line) {
+            self.play_mode = Some(mode);
+            return;
+        }
+        if let Some(liked) = tray_like(line) {
+            // CloudMusic logs menu differences only. The icon remains valid across
+            // any number of track changes until another trayLike update arrives.
+            self.liked = Some(liked);
+            return;
+        }
         if line.contains("playOneTrackInPlayingList") || line.contains("checkPlayPrivilege") {
             let meta = metadata(line);
-            let duplicate = meta.song_id.is_some_and(|id| {
-                self.last_start
-                    .is_some_and(|(last, time)| id == last && t.abs_diff(time) <= 1500)
-            });
+            // A native resource load can switch songs between two start markers.
+            // Only merge duplicates if the live metadata still belongs to that ID.
+            let duplicate = self.meta.song_id == meta.song_id
+                && meta.song_id.is_some_and(|id| {
+                    self.last_start
+                        .is_some_and(|(last, time)| id == last && t.abs_diff(time) <= 1500)
+                });
             if duplicate {
                 self.meta.merge(meta);
             } else {
@@ -335,6 +364,50 @@ impl ElogWatcher {
             self.pausing = true;
             self.ended = true;
         }
+    }
+}
+
+fn parse_mode(line: &str) -> Option<MusicPlayMode> {
+    let mode = if line.contains("播放模式切换") {
+        line.split_once("新播放模式::")?
+            .1
+            .trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '"' | ','))
+            .split('"')
+            .next()?
+    } else if line.contains("【曙光点位】") && (line.contains("_plv") || line.contains("_pld"))
+    {
+        field(line, "mode")?.strip_prefix('"')?.split_once('"')?.0
+    } else {
+        return None;
+    };
+    Some(match mode {
+        "playOrder" | "order" | "list" => MusicPlayMode::Order,
+        "playCycle" | "circulation" => MusicPlayMode::ListLoop,
+        "playOneCycle" | "single" | "one" => MusicPlayMode::SingleLoop,
+        "playRandom" | "random" | "shuffle" => MusicPlayMode::Shuffle,
+        _ => return None,
+    })
+}
+
+fn tray_like(line: &str) -> Option<bool> {
+    let menu = line.split_once("UpdateMenu:")?.1;
+    // Restrict the URL to the trayLike button. Other buttons can use similar icons.
+    let (before, _) = menu.split_once(r#""trayLike""#)?;
+    let start = before.rfind('{')?;
+    let button = serde_json::Deserializer::from_str(&menu[start..])
+        .into_iter::<serde_json::Value>()
+        .next()?
+        .ok()?;
+    if button["id"] != "trayLike" {
+        return None;
+    }
+    let url = button["url"].as_str()?;
+    if url.contains("liked.svg") {
+        Some(true)
+    } else if url.contains("like.svg") {
+        Some(false)
+    } else {
+        None
     }
 }
 
@@ -569,6 +642,109 @@ mod tests {
     }
 
     #[test]
+    fn modes_and_tray_buttons_only_read_the_matching_events() {
+        use MusicPlayMode::*;
+        for (value, mode) in [
+            ("playOrder", Order),
+            ("playCycle", ListLoop),
+            ("playOneCycle", SingleLoop),
+            ("playRandom", Shuffle),
+        ] {
+            assert_eq!(
+                parse_mode(&format!(r#""播放模式切换","新播放模式::","{value}""#)),
+                Some(mode)
+            );
+        }
+        for (value, mode) in [
+            ("order", Order),
+            ("list", Order),
+            ("circulation", ListLoop),
+            ("single", SingleLoop),
+            ("one", SingleLoop),
+            ("random", Shuffle),
+            ("shuffle", Shuffle),
+        ] {
+            for event in ["_plv", "_pld"] {
+                assert_eq!(
+                    parse_mode(&format!(
+                        r#"【曙光点位】,{{"action":"{event}","mode":"{value}"}}"#
+                    )),
+                    Some(mode)
+                );
+            }
+        }
+        assert_eq!(
+            parse_mode(r#"【曙光点位】,{"action":"other","mode":"single"}"#),
+            None
+        );
+        for (icon, expected) in [
+            ("like", Some(false)),
+            ("unlike", Some(false)),
+            ("liked", Some(true)),
+            ("other", None),
+        ] {
+            let line = format!(
+                r#"UpdateMenu:[{{"id":"other","url":"liked.svg"}},{{"id":"trayLike","url":"normalimage=\"file='menu/{icon}.svg'\""}}]"#
+            );
+            assert_eq!(tray_like(&line), expected);
+        }
+    }
+    #[test]
+    fn preload_recovers_controls_before_start_and_tracks_later_changes() {
+        let file = TempLog::new(
+            &(line(0, r#"【曙光点位】,{"action":"_pld","mode":"circulation"}"#)
+                + &line(1, r#"UpdateMenu:[{"id":"trayLike","url":"liked.svg"}]"#)
+                + &line(2, r#""播放模式切换","新播放模式::","playRandom""#)
+                + &start(3, 1)),
+        );
+        let mut w = ElogWatcher::new(file.0.clone());
+        let s = w.snapshot(base()).unwrap();
+        assert_eq!(
+            (s.liked, s.play_mode),
+            (Some(true), Some(MusicPlayMode::Shuffle))
+        );
+        file.append(&line(
+            4,
+            r#"UpdateMenu:[{"id":"trayLike","url":"like.svg"}]"#,
+        ));
+        file.append(&line(5, r#""播放模式切换","新播放模式::","playCycle""#));
+        let s = w.poll().unwrap().unwrap();
+        assert_eq!(
+            (s.liked, s.play_mode),
+            (Some(false), Some(MusicPlayMode::ListLoop))
+        );
+        file.append(&start(6, 2));
+        assert_eq!(w.poll().unwrap().unwrap().liked, Some(false));
+    }
+    #[test]
+    fn unchanged_tray_heart_survives_track_changes_and_preload() {
+        let file = TempLog::new(
+            &(start(0, 1) + &line(1, r#"UpdateMenu:[{"id":"trayLike","url":"liked.svg"}]"#)),
+        );
+        let mut w = ElogWatcher::new(file.0.clone());
+        for event in [
+            start(2, 2),
+            line(
+                3,
+                r#"UpdateMenu:[{"text":"Title - Artist","menu_id":"openVinylPage"}]"#,
+            ),
+            line(4, r#""checkPlayPrivilege",{"songId":3}"#),
+            line(5, r#""native播放资源load完成，开始播放",{"songId":4}"#),
+        ] {
+            file.append(&event);
+            assert_eq!(w.poll().unwrap().unwrap().liked, Some(true));
+        }
+        let mut reloaded = ElogWatcher::new(file.0.clone());
+        let s = reloaded.poll().unwrap().unwrap();
+        assert_eq!((s.song_id, s.liked), (Some(4), Some(true)));
+        file.append(&line(
+            6,
+            r#"UpdateMenu:[{"id":"trayLike","url":"like.svg"}]"#,
+        ));
+        assert_eq!(w.poll().unwrap().unwrap().liked, Some(false));
+        assert_eq!(reloaded.poll().unwrap().unwrap().liked, Some(false));
+    }
+    #[test]
     fn substitution_roundtrip_unicode_and_encoded_newline() {
         let all: Vec<u8> = (0..=255).collect();
         assert_eq!(decode(&encode(&all)), all);
@@ -661,6 +837,27 @@ mod tests {
         assert!(w.pending_seek.is_none() && w.carry.is_empty());
     }
 
+    #[test]
+    fn rapid_resource_switch_and_return_never_merge_the_other_duration() {
+        let mut watcher = ElogWatcher::default();
+        watcher.apply_line(
+            r#""playOneTrackInPlayingList",{"songId":1,"durationMs":135000}"#,
+            1000,
+        );
+        watcher.apply_line(
+            r#""native播放资源load完成，开始播放",{"songId":2,"songDuration":240000}"#,
+            1300,
+        );
+        assert_eq!(watcher.snapshot(1300).unwrap().duration_ms, 240000);
+        watcher.apply_line(r#""checkPlayPrivilege",{"songId":1}"#, 1500);
+        let back = watcher.snapshot(1500).unwrap();
+        assert_eq!(
+            (back.song_id, back.duration_ms, back.position_ms),
+            (Some(1), 0, 0)
+        );
+        watcher.apply_line(r#""native播放资源load完成，开始播放",{"songId":3}"#, 1600);
+        assert_eq!(watcher.snapshot(1600).unwrap().duration_ms, 0);
+    }
     #[test]
     fn pending_metadata_resource_start_and_metadata_never_reset_anchor() {
         let file = TempLog::new(&start(0, 1));

@@ -877,7 +877,9 @@ dependencies = [
  "reqwest",
  "serde_json",
  "sha2",
+ "tempfile",
  "tokio",
+ "tracing",
  "windows 0.58.0",
 ]
 

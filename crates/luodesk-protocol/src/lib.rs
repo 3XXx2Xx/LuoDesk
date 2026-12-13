@@ -97,6 +97,14 @@ wire_enum!(
     LanWifi
 );
 wire_enum!(
+    MusicPlayMode,
+    "snake_case",
+    Order,
+    ListLoop,
+    SingleLoop,
+    Shuffle
+);
+wire_enum!(
     MusicAction,
     "snake_case",
     Play,
@@ -104,7 +112,10 @@ wire_enum!(
     Toggle,
     Next,
     Previous,
-    Seek
+    Seek,
+    ToggleLike,
+    SetPlayMode,
+    PlayTrack
 );
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -346,6 +357,12 @@ pub struct MusicState {
     pub server_timestamp_ms: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lyrics: Option<MusicLyrics>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub liked: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub play_mode: Option<MusicPlayMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub playlist_count: Option<u32>,
 }
 impl Default for MusicState {
     fn default() -> Self {
@@ -364,6 +381,9 @@ impl Default for MusicState {
             playback_rate: 0.0,
             server_timestamp_ms: 0,
             lyrics: None,
+            liked: None,
+            play_mode: None,
+            playlist_count: None,
         }
     }
 }
@@ -610,7 +630,40 @@ pub struct SendMessagePayload {
 #[serde(rename_all = "camelCase")]
 pub struct MusicControlPayload {
     pub action: MusicAction,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub position_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub liked: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub play_mode: Option<MusicPlayMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub song_id: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MusicPlaylistTrack {
+    pub song_id: u64,
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub duration_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cover_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_name: Option<String>,
+    pub display_order: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MusicPlaylistResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_song_id: Option<u64>,
+    pub total: usize,
+    pub tracks: Vec<MusicPlaylistTrack>,
 }
 
 pub type WsClientFrame = WsClientMessage;

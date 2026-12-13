@@ -6,6 +6,7 @@ import type {
   ErrorCode,
   HealthResponse,
   MusicControlPayload,
+  MusicPlaylistResponse,
   MusicState,
   PairedDevice,
   PairingCompleteRequest,
@@ -260,6 +261,10 @@ export class LuoDeskApiClient {
 
   getMusicState(): Promise<MusicState> {
     return this.request<MusicState>("GET", "/api/v1/music/state");
+  }
+
+  getMusicPlaylist(): Promise<MusicPlaylistResponse> {
+    return this.request<MusicPlaylistResponse>("GET", "/api/v1/music/playlist");
   }
 
   controlMusic(payload: MusicControlPayload): Promise<void> {

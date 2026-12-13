@@ -6,6 +6,35 @@ fn roundtrip<T: Serialize + DeserializeOwned>(v: Value) {
     assert_eq!(serde_json::to_value(decoded).unwrap(), v);
 }
 #[test]
+fn music_extensions_are_additive_and_lossless() {
+    for mode in ["order", "list_loop", "single_loop", "shuffle"] {
+        roundtrip::<MusicPlayMode>(json!(mode));
+        roundtrip::<MusicControlPayload>(json!({"action":"set_play_mode","playMode":mode}));
+    }
+    for action in ["toggle_like", "set_play_mode", "play_track"] {
+        roundtrip::<MusicAction>(json!(action));
+    }
+    roundtrip::<MusicControlPayload>(json!({"action":"toggle_like","liked":false,"songId":17}));
+    roundtrip::<MusicControlPayload>(json!({"action":"play_track","songId":u64::MAX}));
+    roundtrip::<MusicControlPayload>(json!({"action":"play"}));
+    let mut old = serde_json::to_value(MusicState::default()).unwrap();
+    for key in ["liked", "playMode", "playlistCount"] {
+        assert!(old.get(key).is_none());
+    }
+    roundtrip::<MusicState>(old.clone());
+    old["liked"] = json!(false);
+    old["playMode"] = json!("list_loop");
+    old["playlistCount"] = json!(0);
+    roundtrip::<MusicState>(old);
+    roundtrip::<MusicPlaylistResponse>(json!({"total":0,"tracks":[]}));
+    roundtrip::<MusicPlaylistResponse>(json!({
+        "total":1, "sourceName":"收藏", "currentSongId":17,
+        "tracks":[{"songId":17,"title":"歌","artist":"甲 / 乙","album":"唱片",
+                   "durationMs":30000,"displayOrder":2,"coverUrl":"https://example.org/17.jpg",
+                   "sourceName":"收藏"}]
+    }));
+}
+#[test]
 fn rest_dtos_are_camel_case_and_lossless() {
     roundtrip::<HealthResponse>(
         json!({"status":"ok","protocolVersion":"1.0.0","uptimeSeconds":u64::MAX,"hostName":"主机"}),

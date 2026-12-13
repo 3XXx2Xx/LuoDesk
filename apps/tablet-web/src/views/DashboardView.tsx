@@ -14,16 +14,17 @@ import {
   Gauge,
   HardDrive,
   Lock,
-  Pause,
-  Play,
   ShieldAlert,
   ShieldCheck,
-  SkipBack,
-  SkipForward,
   Sparkles,
   Thermometer,
 } from "lucide-react";
 import { GlassButton, GlassPill, GlassSurface, useTheme } from "../design-system";
+import {
+  MusicPlaylistModal,
+  MusicSourceBadge,
+  NeteaseTransportBar,
+} from "../components/NeteaseMusicControls";
 import { useApp } from "../state/AppContext";
 import { useInterpolatedPosition } from "../hooks/useInterpolatedPosition";
 import {
@@ -120,7 +121,7 @@ function pickTopTwoTasks(
     return (b.session.updatedAtMs || 0) - (a.session.updatedAtMs || 0);
   });
 
-  return candidates.slice(0, 2);
+  return candidates.slice(0, 4);
 }
 
 function workStateBadge(state: AgentWorkState): {
@@ -169,8 +170,19 @@ export const DashboardView: React.FC = () => {
   const isLiveOrDemo = connectionStatus === "connected" || demoMode;
   const music = snapshot.music;
   const coverUrl = resolveCoverUrl(music.coverUrl);
+  const [coverRetry, setCoverRetry] = useState(0);
+  const effectiveCoverUrl = useMemo(() => {
+    if (!coverUrl) return undefined;
+    if (coverRetry <= 0) return coverUrl;
+    const sep = coverUrl.includes("?") ? "&" : "?";
+    return `${coverUrl}${sep}r=${coverRetry}`;
+  }, [coverUrl, coverRetry]);
+  React.useEffect(() => {
+    setCoverRetry(0);
+  }, [coverUrl]);
   const posMs = useInterpolatedPosition(music, clockOffsetMs, isLiveOrDemo);
   const [dragPosMs, setDragPosMs] = useState<number | null>(null);
+  const [playlistOpen, setPlaylistOpen] = useState(false);
   const draggingTrackRef = useRef(false);
   const displayPosMs = dragPosMs ?? posMs;
 
@@ -271,8 +283,7 @@ export const DashboardView: React.FC = () => {
       <GlassSurface elevation="elevated" interactive rounded="xl" className="dash-music-hero">
         <div className="dash-music-top">
           <div className="dash-music-eyebrow">
-            <Disc3 size={15} className={music.playbackState === "playing" ? "spin-slow" : ""} />
-            <span>{music.connected ? music.sourceApp || "正在播放" : "未检测到媒体播放"}</span>
+            <MusicSourceBadge music={music} />
           </div>
           <GlassButton
             size="sm"
@@ -309,8 +320,18 @@ export const DashboardView: React.FC = () => {
               }}
             >
               <div className="dash-album-halo" aria-hidden="true" />
-              {coverUrl ? (
-                <img src={coverUrl} alt={music.album || music.title} className="dash-album-art" />
+              {effectiveCoverUrl ? (
+                <img
+                  key={effectiveCoverUrl}
+                  src={effectiveCoverUrl}
+                  alt={music.album || music.title}
+                  className="dash-album-art"
+                  onError={() => {
+                    if (coverRetry < 2) {
+                      window.setTimeout(() => setCoverRetry((n) => n + 1), 800);
+                    }
+                  }}
+                />
               ) : (
                 <div className="dash-album-placeholder">
                   <Disc3 size={52} />
@@ -416,35 +437,16 @@ export const DashboardView: React.FC = () => {
             <span className="dash-time-code">{formatDurationMs(music.durationMs)}</span>
           </div>
 
-          <div className="dash-transport-controls">
-            <GlassButton
-              size="icon"
-              variant="ghost"
-              aria-label="上一首"
-              onClick={() => void controlMusic({ action: "previous" })}
-            >
-              <SkipBack size={18} />
-            </GlassButton>
-            <GlassButton
-              size="lg"
-              variant="primary"
-              aria-label={music.playbackState === "playing" ? "暂停" : "播放"}
-              onClick={() => void controlMusic({ action: "toggle" })}
-              className="dash-play-btn"
-            >
-              {music.playbackState === "playing" ? <Pause size={20} /> : <Play size={20} />}
-            </GlassButton>
-            <GlassButton
-              size="icon"
-              variant="ghost"
-              aria-label="下一首"
-              onClick={() => void controlMusic({ action: "next" })}
-            >
-              <SkipForward size={18} />
-            </GlassButton>
-          </div>
+          <NeteaseTransportBar
+            music={music}
+            variant="dashboard"
+            onControl={controlMusic}
+            onOpenPlaylist={() => setPlaylistOpen(true)}
+          />
         </div>
       </GlassSurface>
+
+      <MusicPlaylistModal open={playlistOpen} onClose={() => setPlaylistOpen(false)} />
 
       {/* Right Column (~44%): Dual-Core Agent Cards + Restrained System Pulse */}
       <div className="dash-right-stack">

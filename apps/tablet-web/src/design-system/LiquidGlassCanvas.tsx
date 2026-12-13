@@ -147,14 +147,17 @@ function buildSoftCoverTile(img: HTMLImageElement): HTMLCanvasElement | null {
 const FIXED_WALLPAPER_URL = "/user-wallpaper.jpg";
 
 export const LiquidGlassCanvas: React.FC<LiquidGlassCanvasProps> = ({ paused = false }) => {
-  const { palette, qualitySpec, coverUrl, nightDim } = useTheme();
+  const { palette, qualitySpec, coverUrl, nightDim, wallpaperMode, customWallpaper } = useTheme();
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const coverCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const coverTileRef = useRef<HTMLCanvasElement | null>(null);
   const [hasCoverTile, setHasCoverTile] = React.useState(false);
   const [fixedWallpaperOk, setFixedWallpaperOk] = React.useState(true);
 
-  const showFlowingCover = !fixedWallpaperOk && Boolean(coverUrl) && !palette.isLight;
+  const showCustomWallpaper = wallpaperMode === "custom" && Boolean(customWallpaper);
+  const showDefaultWallpaper = !showCustomWallpaper && wallpaperMode !== "dynamic" && fixedWallpaperOk;
+  const wallpaperCoversCanvas = showCustomWallpaper || showDefaultWallpaper;
+  const showFlowingCover = !wallpaperCoversCanvas && Boolean(coverUrl) && !palette.isLight;
 
   useEffect(() => {
     if (!showFlowingCover || !coverUrl) {
@@ -298,7 +301,7 @@ export const LiquidGlassCanvas: React.FC<LiquidGlassCanvasProps> = ({ paused = f
 
   useEffect(() => {
     const canvas = canvasRef.current;
-    if (!canvas || !qualitySpec.enableWebGL || paused) {
+    if (!canvas || !qualitySpec.enableWebGL || paused || wallpaperCoversCanvas) {
       return;
     }
 
@@ -468,13 +471,34 @@ export const LiquidGlassCanvas: React.FC<LiquidGlassCanvasProps> = ({ paused = f
       cancelAnimationFrame(rafId);
       window.removeEventListener("resize", resize);
     };
-  }, [qualitySpec, paused, palette]);
+  }, [qualitySpec, paused, palette, wallpaperCoversCanvas]);
 
   const useCoverCanvas = showFlowingCover && hasCoverTile;
 
   return (
     <div className="lg-ambient-stage" aria-hidden="true">
-      {fixedWallpaperOk ? (
+      {showCustomWallpaper && customWallpaper ? (
+        <>
+          {customWallpaper.kind === "video" ? (
+            <video
+              key={customWallpaper.objectUrl}
+              src={customWallpaper.objectUrl}
+              autoPlay
+              loop
+              muted
+              playsInline
+              className="lg-fixed-wallpaper"
+            />
+          ) : (
+            <img
+              src={customWallpaper.objectUrl}
+              alt=""
+              className="lg-fixed-wallpaper"
+            />
+          )}
+          <div className="lg-fixed-wallpaper-veil" />
+        </>
+      ) : showDefaultWallpaper ? (
         <>
           <img
             src={FIXED_WALLPAPER_URL}

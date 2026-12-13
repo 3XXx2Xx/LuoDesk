@@ -15,4 +15,8 @@ sha2.workspace = true
 hex.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-windows.workspace = true
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+windows = { workspace = true, features = ["Win32_Graphics_Gdi", "Win32_Graphics_Dwm", "Win32_Media"] }
+
+[dev-dependencies]
+tempfile.workspace = true

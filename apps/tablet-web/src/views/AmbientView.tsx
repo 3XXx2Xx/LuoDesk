@@ -11,16 +11,11 @@ import {
 } from "lucide-react";
 import { GlassButton, GlassPill, GlassSurface, useTheme } from "../design-system";
 import { useApp } from "../state/AppContext";
-import {
-  clearLocalWallpaper,
-  loadLocalWallpaper,
-  saveLocalWallpaper,
-  type CustomWallpaperRecord,
-} from "../services/wallpaperStore";
+import { isNeteaseMusicSource, NeteaseCloudMusicLogo } from "../components/NeteaseMusicControls";
 
 /**
  * Ambient Desk Companion Mode:
- * - Local user-imported static image or video wallpaper (IndexedDB persisted, zero copyrighted assets)
+ * - Uses global user-imported static image or video wallpaper (shared across all views)
  * - Minimalist oversized clock with toggleable date
  * - Floating music mini-widget + Agent breathing status capsule
  * - Periodic OLED/LCD pixel-shift burn-in protection
@@ -28,26 +23,20 @@ import {
  */
 export const AmbientView: React.FC = () => {
   const { snapshot, clockOffsetMs, controlMusic, setActiveView } = useApp();
-  const { quality, setQuality, nightDim, setNightDim } = useTheme();
+  const {
+    quality,
+    setQuality,
+    nightDim,
+    setNightDim,
+    customWallpaper,
+    importGlobalWallpaper,
+    clearGlobalWallpaper,
+  } = useTheme();
 
   const [nowDate, setNowDate] = useState(() => new Date(Date.now() + clockOffsetMs));
   const [showDate, setShowDate] = useState(true);
-  const [wallpaper, setWallpaper] = useState<CustomWallpaperRecord | null>(null);
   const [burnShift, setBurnShift] = useState({ x: 0, y: 0 });
   const fileInputRef = useRef<HTMLInputElement | null>(null);
-
-  useEffect(() => {
-    let activeUrl: string | null = null;
-    void loadLocalWallpaper().then((loaded) => {
-      if (loaded) {
-        activeUrl = loaded.objectUrl;
-        setWallpaper(loaded);
-      }
-    });
-    return () => {
-      if (activeUrl) URL.revokeObjectURL(activeUrl);
-    };
-  }, []);
 
   useEffect(() => {
     const timer = setInterval(() => {
@@ -76,20 +65,12 @@ export const AmbientView: React.FC = () => {
   const handleImportWallpaper = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
-    if (wallpaper?.objectUrl) {
-      URL.revokeObjectURL(wallpaper.objectUrl);
-    }
-    const saved = await saveLocalWallpaper(file);
-    setWallpaper(saved);
+    await importGlobalWallpaper(file);
     e.target.value = "";
   };
 
   const handleClearWallpaper = async () => {
-    if (wallpaper?.objectUrl) {
-      URL.revokeObjectURL(wallpaper.objectUrl);
-    }
-    await clearLocalWallpaper();
-    setWallpaper(null);
+    await clearGlobalWallpaper();
   };
 
   const hours = String(nowDate.getHours()).padStart(2, "0");
@@ -108,29 +89,6 @@ export const AmbientView: React.FC = () => {
 
   return (
     <section className="ambient-stage" aria-label="氛围桌搭模式">
-      {/* Optional local user-imported wallpaper layer */}
-      {wallpaper && (
-        <div className="ambient-wallpaper-layer" aria-hidden="true">
-          {wallpaper.kind === "video" ? (
-            <video
-              src={wallpaper.objectUrl}
-              autoPlay
-              loop
-              muted
-              playsInline
-              className="ambient-wallpaper-media"
-            />
-          ) : (
-            <img
-              src={wallpaper.objectUrl}
-              alt="本地氛围壁纸"
-              className="ambient-wallpaper-media"
-            />
-          )}
-          <div className="ambient-wallpaper-scrim" />
-        </div>
-      )}
-
       {/* Center Clock with Burn-In Protection Micro-Shift */}
       <div
         className="ambient-center-block"
@@ -184,7 +142,11 @@ export const AmbientView: React.FC = () => {
         {music.connected && music.title && (
           <GlassSurface elevation="floating" rounded="pill" interactive className="ambient-music-pill">
             <div className="ambient-music-inner">
-              <Disc3 size={18} className={music.playbackState === "playing" ? "spin-slow" : ""} />
+              {isNeteaseMusicSource(music.sourceApp) ? (
+                <NeteaseCloudMusicLogo size={18} />
+              ) : (
+                <Disc3 size={18} className={music.playbackState === "playing" ? "spin-slow" : ""} />
+              )}
               <button
                 type="button"
                 className="ambient-music-text"
@@ -218,17 +180,17 @@ export const AmbientView: React.FC = () => {
               size="sm"
               variant="ghost"
               onClick={() => fileInputRef.current?.click()}
-              title="从平板本地导入静态图片或视频作为壁纸"
+              title="导入静态图片或视频并设为全局壁纸"
             >
               <ImagePlus size={15} />
-              <span>导入壁纸</span>
+              <span>全局壁纸</span>
             </GlassButton>
-            {wallpaper && (
+            {customWallpaper && (
               <GlassButton
                 size="sm"
                 variant="ghost"
                 onClick={() => void handleClearWallpaper()}
-                title="移除本地壁纸并还原液态玻璃流光"
+                title="移除自定义全局壁纸并还原默认壁纸"
               >
                 <Trash2 size={15} />
               </GlassButton>

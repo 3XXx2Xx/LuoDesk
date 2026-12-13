@@ -3,6 +3,7 @@ import type {
   ConnectionTransport,
   CreateSessionRequest,
   MusicControlPayload,
+  MusicPlaylistResponse,
   ResolveApprovalPayload,
   StateSnapshot,
   TransportStatus,
@@ -126,6 +127,7 @@ interface AppContextValue {
   abortSession: (sessionId: string, agentId: string) => Promise<void>;
   resolveApproval: (approvalId: string, payload: ResolveApprovalPayload) => Promise<void>;
   controlMusic: (payload: MusicControlPayload) => Promise<void>;
+  getMusicPlaylist: () => Promise<MusicPlaylistResponse>;
 
   // Tablet PWA utilities
   wakeLockSupported: boolean;
@@ -274,6 +276,56 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const resolved = resolveCoverUrl(store.snapshot.music.coverUrl);
     syncAlbumCover(resolved);
   }, [store.snapshot.music.coverUrl, resolveCoverUrl, syncAlbumCover]);
+
+  // Periodic music & cover consistency monitor (catches late cover/heart/mode updates if WS missed a beat)
+  useEffect(() => {
+    if (demoMode || !deviceToken || connectionStatus !== "connected") {
+      return;
+    }
+    let cancelled = false;
+    const syncMusicState = async () => {
+      try {
+        const latest = await apiClient.getMusicState();
+        if (cancelled) return;
+        setStore((prev) => {
+          const cur = prev.snapshot.music;
+          const changed =
+            cur.connected !== latest.connected ||
+            cur.trackKey !== latest.trackKey ||
+            cur.songId !== latest.songId ||
+            cur.coverUrl !== latest.coverUrl ||
+            cur.liked !== latest.liked ||
+            cur.playMode !== latest.playMode ||
+            cur.playlistCount !== latest.playlistCount ||
+            cur.title !== latest.title ||
+            cur.artist !== latest.artist ||
+            cur.album !== latest.album;
+          if (!changed) return prev;
+          return applyDomainEvent(
+            prev,
+            {
+              type: "MusicChanged",
+              music: {
+                ...latest,
+                lyrics: latest.lyrics ?? (cur.trackKey === latest.trackKey ? cur.lyrics : undefined),
+              },
+            },
+            undefined,
+            latest.serverTimestampMs || Date.now(),
+          );
+        });
+      } catch {
+        // Ignore transient poll errors; WS remains primary transport
+      }
+    };
+    const timer = window.setInterval(() => {
+      void syncMusicState();
+    }, 3500);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [apiClient, connectionStatus, demoMode, deviceToken]);
 
   // Fullscreen event sync
   useEffect(() => {
@@ -697,14 +749,69 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               serverTimestampMs: now,
             });
           }
+          if (payload.action === "toggle_like") {
+            const nextLiked = payload.liked !== undefined ? payload.liked : !m.liked;
+            return applyDomainEvent(prev, {
+              type: "MusicChanged",
+              music: { ...m, liked: nextLiked, serverTimestampMs: now },
+            });
+          }
+          if (payload.action === "set_play_mode" && payload.playMode) {
+            return applyDomainEvent(prev, {
+              type: "MusicChanged",
+              music: { ...m, playMode: payload.playMode, serverTimestampMs: now },
+            });
+          }
+          if (payload.action === "play_track" && payload.songId !== undefined) {
+            return applyDomainEvent(prev, {
+              type: "MusicChanged",
+              music: {
+                ...m,
+                songId: payload.songId,
+                positionMs: 0,
+                playbackState: "playing",
+                playbackRate: 1.0,
+                serverTimestampMs: now,
+              },
+            });
+          }
           return prev;
         });
         return;
       }
-      await apiClient.controlMusic(payload);
+      try {
+        await apiClient.controlMusic(payload);
+      } catch (err) {
+        setToastError(err instanceof LuoDeskApiError ? err.message : "音乐控制指令执行失败");
+        throw err;
+      }
     },
     [apiClient, demoMode],
   );
+
+  const getMusicPlaylist = useCallback(async (): Promise<MusicPlaylistResponse> => {
+    if (demoMode) {
+      const cur = store.snapshot.music;
+      return {
+        sourceName: "DEMO 播放队列",
+        currentSongId: cur.songId ?? 1001,
+        total: 1,
+        tracks: [
+          {
+            songId: cur.songId ?? 1001,
+            title: cur.title || "Crystal Horizon (Demo Preview)",
+            artist: cur.artist || "LuoDesk Acoustic Lab",
+            album: cur.album || "Liquid Glass Sessions",
+            durationMs: cur.durationMs || 186_000,
+            coverUrl: cur.coverUrl,
+            sourceName: "DEMO 播放队列",
+            displayOrder: 0,
+          },
+        ],
+      };
+    }
+    return apiClient.getMusicPlaylist();
+  }, [apiClient, demoMode, store.snapshot.music]);
 
   const dismissCompletionNotice = useCallback((id: string) => {
     setStore((prev) => ({
@@ -763,6 +870,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       abortSession,
       resolveApproval,
       controlMusic,
+      getMusicPlaylist,
       wakeLockSupported,
       wakeLockActive,
       toggleWakeLock,
@@ -808,6 +916,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       abortSession,
       resolveApproval,
       controlMusic,
+      getMusicPlaylist,
       wakeLockSupported,
       wakeLockActive,
       toggleWakeLock,
