@@ -33,8 +33,19 @@ apps/desktop/src-tauri/target/
 Thumbs.db
 desktop.ini
 
+# Android / Gradle
+apps/tablet-android/.gradle/
+apps/tablet-android/.kotlin/
+apps/tablet-android/build/
+apps/tablet-android/app/build/
+apps/tablet-android/local.properties
+*.keystore
+*.jks
+.idea/
+
 # Local personal wallpapers (never committed to git)
 apps/tablet-web/public/user-wallpaper.*
+apps/tablet-android/app/src/main/res/drawable-nodpi/user_wallpaper.*
 
 # Workflow / scratch / release bundles
 .workflow/
