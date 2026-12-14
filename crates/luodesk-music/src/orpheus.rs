@@ -1,5 +1,5 @@
 //! Native CloudMusic webcmd transport, with an owned, bounded window guard.
-use luodesk_protocol::MusicPlayMode;
+use luodesk_protocol::{MusicAction, MusicPlayMode, PlaybackState};
 
 fn base64(bytes: &[u8]) -> String {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -22,6 +22,21 @@ fn base64(bytes: &[u8]) -> String {
         });
     }
     out
+}
+
+fn transport_json(action: MusicAction, state: PlaybackState) -> Option<&'static str> {
+    let action = match (action, state) {
+        (MusicAction::Toggle, PlaybackState::Playing) => MusicAction::Pause,
+        (MusicAction::Toggle, _) => MusicAction::Play,
+        (action, _) => action,
+    };
+    match action {
+        MusicAction::Play => Some(r#"{"cmd":"resume"}"#),
+        MusicAction::Pause => Some(r#"{"cmd":"pause"}"#),
+        MusicAction::Next => Some(r#"{"cmd":"next"}"#),
+        MusicAction::Previous => Some(r#"{"cmd":"previous"}"#),
+        _ => None,
+    }
 }
 
 fn seek_json(position_ms: u64) -> String {
@@ -63,6 +78,7 @@ fn command_uri(json: &str) -> String {
 #[cfg(windows)]
 pub use native::{
     ensure_running, play_track, player_started_ms, seek, send_like_shortcut, set_play_mode,
+    transport,
 };
 
 #[cfg(windows)]
@@ -1391,6 +1407,12 @@ mod native {
         }
     }
 
+    pub fn transport(action: super::MusicAction, state: super::PlaybackState) -> ApiResult<()> {
+        let json = super::transport_json(action, state)
+            .ok_or_else(|| error("Unsupported transport action"))?;
+        send_command(json)
+    }
+
     pub fn seek(position_ms: u64) -> ApiResult<()> {
         send_command(&seek_json(position_ms))
     }
@@ -1478,6 +1500,28 @@ mod tests {
         }
         result
     }
+    #[test]
+    fn transport_targets_cloudmusic_with_explicit_playback_intent() {
+        use PlaybackState::{Paused, Playing, Stopped};
+        for (action, state, expected) in [
+            (MusicAction::Play, Paused, "resume"),
+            (MusicAction::Pause, Playing, "pause"),
+            (MusicAction::Toggle, Playing, "pause"),
+            (MusicAction::Toggle, Paused, "resume"),
+            (MusicAction::Toggle, Stopped, "resume"),
+            (MusicAction::Next, Playing, "next"),
+            (MusicAction::Previous, Paused, "previous"),
+        ] {
+            let uri = command_uri(transport_json(action, state).unwrap());
+            let json = unbase64(uri.strip_prefix("orpheus://").unwrap());
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&json).unwrap(),
+                serde_json::json!({"cmd":expected})
+            );
+        }
+        assert!(transport_json(MusicAction::Seek, Playing).is_none());
+    }
+
     #[test]
     fn only_reselecting_current_track_seeks_and_resumes() {
         let ordinary = track_commands(42, false);

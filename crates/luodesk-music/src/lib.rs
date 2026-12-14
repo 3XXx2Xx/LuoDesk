@@ -777,7 +777,7 @@ impl MediaController for NativeController {
                     let position_ms = payload.position_ms.ok_or_else(|| {
                         ApiError::new(ErrorCode::InvalidArgument, "seek requires positionMs")
                     })?;
-                    smtc::control(payload).or_else(|_| orpheus::seek(position_ms))
+                    smtc::control(payload, || orpheus::seek(position_ms))
                 }
                 MusicAction::SetPlayMode => {
                     orpheus::set_play_mode(payload.play_mode.expect("validated mode"))
@@ -797,7 +797,9 @@ impl MediaController for NativeController {
                     }
                     Ok(())
                 }
-                _ => smtc::control(payload),
+                action => smtc::control(payload, || {
+                    orpheus::transport(action, self.state.snapshot().music.playback_state)
+                }),
             }
         }
         #[cfg(not(windows))]
@@ -852,15 +854,20 @@ impl MusicService {
     }
 
     async fn dispatch(&self, p: MusicControlPayload) -> ApiResult<()> {
-        let switching = matches!(
+        let refresh = matches!(
             p.action,
-            MusicAction::Next | MusicAction::Previous | MusicAction::PlayTrack
+            MusicAction::Play
+                | MusicAction::Pause
+                | MusicAction::Toggle
+                | MusicAction::Next
+                | MusicAction::Previous
+                | MusicAction::PlayTrack
         );
         let controller = self.controller.clone();
         tokio::task::spawn_blocking(move || controller.control(p))
             .await
             .map_err(error)??;
-        if switching {
+        if refresh {
             self.refresh.notify_one();
         }
         Ok(())
@@ -1406,9 +1413,16 @@ mod smtc {
         }
         Err(error("NetEase CloudMusic SMTC session not found"))
     }
-    pub fn control(p: MusicControlPayload) -> ApiResult<()> {
-        let _apartment = Apartment::enter()?;
-        let session = session()?;
+    pub fn control(
+        p: MusicControlPayload,
+        fallback: impl FnOnce() -> ApiResult<()>,
+    ) -> ApiResult<()> {
+        let Ok(_apartment) = Apartment::enter() else {
+            return fallback();
+        };
+        let Ok(session) = session() else {
+            return fallback();
+        };
         let operation = match p.action {
             MusicAction::SetPlayMode | MusicAction::ToggleLike | MusicAction::PlayTrack => {
                 return Err(error("Not an SMTC action"));
@@ -1425,7 +1439,7 @@ mod smtc {
                     .and_then(|c| c.IsPlaybackPositionEnabled())
                     .unwrap_or(false);
                 if !can_seek {
-                    return Err(error("SMTC session does not support playback seek"));
+                    return fallback();
                 }
                 let pos = p
                     .position_ms
@@ -1436,12 +1450,15 @@ mod smtc {
                     })?;
                 session.TryChangePlaybackPositionAsync(pos)
             }
-        }
-        .map_err(error)?;
+        };
+        let Ok(operation) = operation else {
+            return fallback();
+        };
+        // Do not replay an ambiguous completion: Next/Previous could skip twice.
         if operation.get().map_err(error)? {
             Ok(())
         } else {
-            Err(error("SMTC rejected media control"))
+            fallback()
         }
     }
     type Sample = (MusicState, Option<cover::Image>);
@@ -1738,7 +1755,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn switch_commands_wake_the_sampler() {
+    async fn transport_commands_wake_the_sampler() {
         struct Accept;
         impl MediaController for Accept {
             fn control(&self, _: MusicControlPayload) -> ApiResult<()> {
@@ -1751,6 +1768,9 @@ mod tests {
             Arc::new(Accept),
         );
         for action in [
+            MusicAction::Play,
+            MusicAction::Pause,
+            MusicAction::Toggle,
             MusicAction::Next,
             MusicAction::Previous,
             MusicAction::PlayTrack,

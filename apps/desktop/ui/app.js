@@ -188,7 +188,7 @@ function renderMusic(music) {
   title.textContent = music.title || (music.songId ? `歌曲 ${music.songId}` : "未知曲目");
   const detail = document.createElement("div");
   detail.className = "muted";
-  const source = local ? "本地播放日志（部分控制需开启系统媒体控制）" : "Windows SMTC";
+  const source = local ? "本地播放日志 · 网易云原生控制" : "Windows SMTC";
   detail.textContent = `来源: ${source} · 状态: ${music.playbackState} · 歌词行: ${music.lyrics?.lines?.length || 0}`;
   card.replaceChildren(title, ` — ${music.artist || "未知歌手"}`, detail);
 }
