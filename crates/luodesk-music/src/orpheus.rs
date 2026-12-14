@@ -61,7 +61,9 @@ fn command_uri(json: &str) -> String {
 }
 
 #[cfg(windows)]
-pub use native::{ensure_running, play_track, seek, send_like_shortcut, set_play_mode};
+pub use native::{
+    ensure_running, play_track, player_started_ms, seek, send_like_shortcut, set_play_mode,
+};
 
 #[cfg(windows)]
 mod native {
@@ -301,13 +303,32 @@ mod native {
         cloudmusic_processes().map(|_| ())
     }
 
-    fn locate() -> ApiResult<Located> {
-        let processes = cloudmusic_processes()?;
-        let root_pid = processes
+    fn root_pid(processes: &[(u32, u32)]) -> u32 {
+        processes
             .iter()
             .find(|&&(_, parent)| !processes.iter().any(|&(p, _)| p == parent))
             .map(|&(pid, _)| pid)
-            .unwrap_or(processes[0].0);
+            .unwrap_or(processes[0].0)
+    }
+
+    pub fn player_started_ms() -> Option<i64> {
+        use windows::Win32::{Foundation::FILETIME, System::Threading::GetProcessTimes};
+        let pid = root_pid(&cloudmusic_processes().ok()?);
+        let process =
+            Handle(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?);
+        let mut created = FILETIME::default();
+        let mut exit = FILETIME::default();
+        let mut kernel = FILETIME::default();
+        let mut user = FILETIME::default();
+        unsafe { GetProcessTimes(process.0, &mut created, &mut exit, &mut kernel, &mut user) }
+            .ok()?;
+        let ticks = (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime);
+        Some((ticks / 10_000) as i64 - 11_644_473_600_000)
+    }
+
+    fn locate() -> ApiResult<Located> {
+        let processes = cloudmusic_processes()?;
+        let root_pid = root_pid(&processes);
         let pids: Vec<_> = processes.iter().map(|&(pid, _)| pid).collect();
         let windows = player_windows(&pids, true);
         let main = windows

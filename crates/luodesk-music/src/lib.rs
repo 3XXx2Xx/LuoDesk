@@ -513,6 +513,7 @@ impl LyricsService {
 }
 pub fn music_event(previous: &MusicState, current: &MusicState) -> Option<DomainEvent> {
     if previous.track_key != current.track_key
+        || previous.source_app != current.source_app
         || previous.connected != current.connected
         || previous.title != current.title
         || previous.artist != current.artist
@@ -982,13 +983,41 @@ impl MusicService {
             }
             let started = Instant::now();
             #[cfg(windows)]
-            let (sampled, queue) = {
+            let (sampled, queue, log) = {
                 let skip_key = covers.skip_key();
                 let playlist = self.playlist.clone();
+                let watcher = self.elog.clone();
                 tokio::task::spawn_blocking(move || {
-                    let sample = smtc::sample(skip_key.as_deref()).ok();
-                    let queue = sample.as_ref().and_then(|_| playlist.read());
-                    (sample, queue)
+                    let sample = smtc::sample(skip_key.as_deref())
+                        .ok()
+                        .filter(|(music, _)| !music.title.trim().is_empty());
+                    let started = if sample.is_none() {
+                        orpheus::player_started_ms()
+                    } else {
+                        None
+                    };
+                    let log = {
+                        let mut watcher = watcher.lock().expect("elog lock");
+                        watcher.poll().ok().flatten().filter(|_| {
+                            sample.is_some()
+                                || started.is_some_and(|ms| watcher.belongs_to_player(ms))
+                        })
+                    };
+                    let queue = (sample.is_some() || log.is_some())
+                        .then(|| playlist.read())
+                        .flatten();
+                    let sample = sample.or_else(|| {
+                        started.map(|_| {
+                            (
+                                local_player(
+                                    log.as_ref(),
+                                    queue.as_deref().map_or(&[], Vec::as_slice),
+                                ),
+                                None,
+                            )
+                        })
+                    });
+                    (sample, queue, log)
                 })
                 .await
                 .unwrap_or_default()
@@ -997,6 +1026,8 @@ impl MusicService {
             let sampled: Option<(MusicState, Option<cover::Image>)> = None;
             #[cfg(not(windows))]
             let queue: Option<Arc<Vec<MusicPlaylistTrack>>> = None;
+            #[cfg(not(windows))]
+            let log: Option<elog::ElogSnapshot> = None;
             let (mut current, cover) = sampled.unwrap_or((
                 MusicState {
                     server_timestamp_ms: now(),
@@ -1029,7 +1060,6 @@ impl MusicService {
             next_poll =
                 started + Duration::from_millis(if started < fast_until { 200 } else { 500 });
             current.playlist_count = queue.as_ref().map(|q| q.len() as u32);
-            let log = self.elog.lock().expect("elog lock").poll().ok().flatten();
             apply_player_controls(&mut current, log.as_ref());
             let authoritative = timeline.apply_local(
                 &mut current,
@@ -1169,6 +1199,35 @@ impl MusicService {
         }
     }
 }
+// Without SMTC, only an event from the running player can identify the song.
+// A running process or a cached playlist alone is not a playback session.
+#[cfg(any(windows, test))]
+fn local_player(log: Option<&elog::ElogSnapshot>, queue: &[MusicPlaylistTrack]) -> MusicState {
+    let mut music = MusicState {
+        source_app: Some("cloudmusic.exe (local)".into()),
+        server_timestamp_ms: now(),
+        ..Default::default()
+    };
+    let Some(log) = log.filter(|s| !s.ended && (s.song_id.is_some() || !s.title.trim().is_empty()))
+    else {
+        return music;
+    };
+    let entry = log
+        .song_id
+        .and_then(|id| queue.iter().find(|track| track.song_id == id));
+    music.connected = true;
+    music.song_id = log.song_id;
+    music.title = entry.map_or(&log.title, |t| &t.title).clone();
+    music.artist = entry.map_or(&log.artist, |t| &t.artist).clone();
+    music.album = entry.map_or(&log.album, |t| &t.album).clone();
+    let identity = match log.song_id {
+        Some(id) => format!("netease:{id}"),
+        None => format!("{}\0{}\0{}", music.title, music.artist, music.album),
+    };
+    music.track_key = Some(hex::encode(Sha256::digest(identity)));
+    music
+}
+
 fn apply_player_controls(current: &mut MusicState, snapshot: Option<&elog::ElogSnapshot>) {
     // The tray and playback mode remain live while the track metadata catches up.
     if current.connected
@@ -1334,12 +1393,14 @@ mod smtc {
             .map_err(error)?;
         let sessions = manager.GetSessions().map_err(error)?;
         for s in sessions {
-            let name = s
-                .SourceAppUserModelId()
-                .map_err(error)?
-                .to_string()
-                .to_lowercase();
-            if name.contains("cloudmusic") || name.contains("netease") {
+            let Ok(app_id) = s.SourceAppUserModelId() else {
+                continue;
+            };
+            let name = app_id.to_string().to_lowercase();
+            if name.contains("cloudmusic")
+                || name.contains("netease")
+                || name.contains("网易云音乐")
+            {
                 return Ok(s);
             }
         }
@@ -1770,6 +1831,59 @@ mod tests {
             assert!(music_event(&current, &current).is_none());
             previous = current;
         }
+    }
+
+    #[test]
+    fn local_player_requires_live_track_and_matches_queue_by_id() {
+        let queue = [MusicPlaylistTrack {
+            song_id: 42,
+            title: "歌曲".into(),
+            artist: "歌手".into(),
+            album: "专辑".into(),
+            cover_url: None,
+            source_name: None,
+            display_order: 0,
+            duration_ms: 180000,
+        }];
+        let idle = local_player(None, &queue);
+        assert!(!idle.connected && idle.track_key.is_none() && idle.source_app.is_some());
+        let mut log = elog::ElogSnapshot {
+            song_id: Some(42),
+            title: String::new(),
+            artist: String::new(),
+            album: String::new(),
+            duration_ms: 0,
+            position_ms: 3500,
+            liked: None,
+            play_mode: None,
+            ended: false,
+            pausing: true,
+        };
+        let mut current = local_player(Some(&log), &queue);
+        assert!(current.connected);
+        assert_eq!(current.title, "歌曲");
+        let mut timeline = TrackTimeline::default();
+        assert!(
+            timeline
+                .apply_local(&mut current, &queue, Some(&log))
+                .is_some()
+        );
+        assert_eq!(timeline.duration(0), 180000);
+        log.ended = true;
+        assert!(!local_player(Some(&log), &queue).connected);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires a running CloudMusic client with a playing or paused track"]
+    fn installed_player_has_live_track() {
+        let started = orpheus::player_started_ms().expect("CloudMusic process");
+        let mut watcher = elog::ElogWatcher::open_default();
+        let log = watcher.poll().unwrap().expect("playback event");
+        assert!(watcher.belongs_to_player(started));
+        let queue = playlist::Playlist::local().read().unwrap_or_default();
+        let current = local_player(Some(&log), &queue);
+        assert!(current.connected && !current.title.is_empty());
     }
 
     #[test]

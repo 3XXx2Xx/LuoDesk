@@ -209,6 +209,34 @@ fn summary() -> AgentSummary {
         updated_at_ms: now(),
     }
 }
+// WindowsApps is normally not enumerable by a desktop user. Ask Windows for
+// the registered package, not the Electron launcher or the separate runtime.
+#[cfg(windows)]
+fn store_codex() -> Option<PathBuf> {
+    use std::os::windows::process::CommandExt;
+    let shell = PathBuf::from(std::env::var_os("SystemRoot")?)
+        .join("System32/WindowsPowerShell/v1.0/powershell.exe");
+    let output = std::process::Command::new(shell)
+        .creation_flags(0x0800_0000)
+        .args(["-NoProfile", "-NonInteractive", "-Command"])
+        .arg(concat!(
+            "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); ",
+            "Get-AppxPackage -Name OpenAI.Codex | Select-Object -ExpandProperty InstallLocation"
+        ))
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    String::from_utf8(output.stdout)
+        .ok()?
+        .lines()
+        .map(PathBuf::from)
+        .filter(|root| root.is_absolute())
+        .map(|root| root.join("app/resources/codex.exe"))
+        .find(|path| path.is_file())
+}
+
 pub fn locate_codex() -> Option<PathBuf> {
     if let Some(path) = std::env::var_os("CODEX_BINARY")
         .map(PathBuf::from)
@@ -225,6 +253,13 @@ pub fn locate_codex() -> Option<PathBuf> {
         candidates.push(local.join("Programs/OpenAI/Codex/bin/codex.exe"));
         candidates.push(local.join("Programs/Codex/resources/codex.exe"));
         candidates.push(local.join("Microsoft/WindowsApps/codex.exe"));
+    }
+    if let Some(path) = candidates.drain(..).find(|path| path.is_file()) {
+        return Some(path);
+    }
+    #[cfg(windows)]
+    if let Some(path) = store_codex() {
+        return Some(path);
     }
     if let Some(program_files) = std::env::var_os("ProgramFiles") {
         let apps = PathBuf::from(program_files).join("WindowsApps");
@@ -262,9 +297,10 @@ impl CodexAdapter {
             _child: None,
         };
         let result = async {
-            let executable = locate_codex().ok_or_else(|| {
-                unavailable("codex executable not found in PATH or installation locations")
-            })?;
+            let executable = tokio::task::spawn_blocking(locate_codex)
+                .await
+                .map_err(unavailable)?
+                .ok_or_else(|| unavailable("找不到 Codex CLI，请安装 Codex 或设置 CODEX_BINARY 指向 CLI 可执行文件"))?;
             let mut cmd = Command::new(executable);
             cmd.arg("app-server")
                 .stdin(std::process::Stdio::piped())
@@ -854,6 +890,22 @@ impl AgentAdapter for CodexAdapter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
+    #[tokio::test]
+    #[ignore = "requires the Microsoft Store edition of Codex"]
+    async fn installed_store_cli_responds() {
+        let cli = store_codex().expect("registered Codex CLI");
+        assert_eq!(locate_codex(), Some(cli));
+        let adapter = CodexAdapter::connect(StateStore::new("host".into())).await;
+        let status = adapter.summary();
+        assert_eq!(
+            status.connection_state,
+            AgentConnectionState::Connected,
+            "{:?}",
+            status.last_error
+        );
+    }
+
     #[tokio::test]
     async fn injected_rpc_correlates_and_receives_requests() {
         let (client, server) = tokio::io::duplex(65536);
